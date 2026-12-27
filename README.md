@@ -137,7 +137,7 @@ Implemented in [app/services/payments.py](./app/services/payments.py) and [app/r
 - **Out-of-order protection:** Rejects pings with older timestamps or non-increasing `version` values.
 - **Stale detection:** Redis GEO coordinates with missing or unparseable `last_seen` timestamps are always treated as stale (`is_stale: true`, `location_source: "last_known"`).
 - **ETA fallback:** Live rider ETA is computed only from fresh coordinates using `RIDER_ASSUMED_SPEED_KMH`. Stale or missing rider positions fall back cleanly instead of reporting a misleading live ETA.
-- **SSE streaming (`GET /api/orders/{id}/track`):** Authenticates via `Authorization: Bearer <token>` or `?token=<token>`, sends an initial snapshot plus live status, assignment, payment, and location events with periodic keepalives.
+- **SSE streaming (`GET /api/orders/{id}/track`):** Authenticates strictly via `Authorization: Bearer <token>` header (query-parameter tokens are rejected), sends an initial snapshot plus live status, assignment, payment, and location events with periodic keepalives.
 
 ---
 
@@ -459,12 +459,32 @@ docker compose ps
 
 Services defined in [docker-compose.yml](./docker-compose.yml):
 
-- `postgres`: PostgreSQL 16 bound to `127.0.0.1:5432`
-- `redis`: Redis 7 with AOF and `--maxmemory 256mb --maxmemory-policy noeviction` bound to `127.0.0.1:6379`
-- `migrate`: Runs `alembic upgrade head` once before API and worker start
-- `api`: Runs Uvicorn as non-root `appuser` with `/ready` healthcheck respecting `PORT`
-- `worker`: Runs `python -m app.worker` as non-root `appuser` with outbox and concurrency settings
-- `portal` *(optional, `profiles: ["portal"]`)*: Multi-stage pinned Node 22 LTS + unprivileged Nginx (`uid=101`, port `8080`) serving the SPA and reverse-proxying `/api/*`, `/api/orders/*/track` (unbuffered SSE), `/health`, `/ready`, `/openapi.json`, `/docs`, and `/redoc` same-origin to `http://api:8000`. Container liveness is at `/portal-health`.
+- `postgres`: PostgreSQL 16 on the private `backend` network, bound to `${POSTGRES_BIND_HOST:-127.0.0.1}:5432`
+- `redis`: Redis 7 with AOF, `--maxmemory 256mb --maxmemory-policy noeviction`, and optional `--requirepass "$REDIS_PASSWORD"` on the private `backend` network, bound to `${REDIS_BIND_HOST:-127.0.0.1}:6379`
+- `migrate`: Runs `alembic upgrade head` once on `backend` before API and worker start
+- `api`: Runs Uvicorn as non-root `appuser` connected to both `edge` and `backend`, with `/ready` healthcheck respecting `PORT` and forwarded headers restricted to `TRUSTED_PROXY_IPS` / `FORWARDED_ALLOW_IPS`
+- `worker`: Runs `python -m app.worker` as non-root `appuser` on `backend` only, sharing Redis authentication settings with `api`
+- `portal` *(optional, `profiles: ["portal"]`)*: Multi-stage pinned Node 22 LTS + unprivileged Nginx (`uid=101`, port `8080`) on `edge` **only** (cannot reach `postgres`, `redis`, or `worker` directly). Overwrites `X-Forwarded-For` with `$remote_addr` and proxies `/api/*`, `/api/orders/*/track` (unbuffered SSE), `/health`, `/ready`, `/openapi.json`, `/docs`, and `/redoc` same-origin to `http://api:${API_PORT}`. Container liveness is at `/portal-health`.
+
+### HTTPS / TLS Termination & Production Exposure
+
+- **TLS is NOT terminated by the FastAPI API or the portal Nginx container.** Both containers speak plain HTTP internally (`PORT`, default `8000`, and `8080` for Nginx) so local development works over HTTP without self-signed certificates.
+- In production, **terminate HTTPS/TLS at an external load balancer or ingress reverse proxy** (for example, AWS ALB, Cloud Load Balancing, Cloudflare, Caddy, or Traefik), and forward traffic only to the public ingress service (`portal:8080` or `api:8000` when running backend-only).
+- Never expose `postgres:5432`, `redis:6379`, or `worker` publicly.
+- Set `TRUSTED_PROXY_IPS` (and `FORWARDED_ALLOW_IPS`) strictly to the exact IP address(es) or CIDR subnet of your trusted reverse proxy/load balancer — never `*` in production.
+- Production startup (`ENV=production`) fails fast if `EVAL_MODE=true`, `TRUSTED_PROXY_IPS` contains `*` or an invalid entry, `DATABASE_URL` uses default/empty credentials, `REDIS_PASSWORD` / Redis URL password is missing or a placeholder, `JWT_SECRET` is weak/placeholder (`< 32` chars), or `PAYMENT_WEBHOOK_SECRET` is weak/placeholder (`< 24` chars).
+
+### Dead-Letter Queue (DLQ) Inspection & Replay
+
+Messages that fail `WORKER_MAX_RETRIES` (default `5`) times are persisted to `DISPATCH_DLQ_STREAM` (default `dispatch:orders:dlq`) **before** being acknowledged on the primary stream. Monitor `dispatch_dlq_length` on `GET /api/support/ops/metrics`.
+
+```bash
+# Inspect dead-lettered entries (does not modify the stream)
+redis-cli XRANGE dispatch:orders:dlq - + COUNT 20
+
+# After resolving the root cause, replay a single order safely back to the primary stream
+redis-cli XADD dispatch:orders '*' order_id "<ORDER_ID>" reason "DLQ_REPLAY"
+```
 
 ---
 
@@ -483,7 +503,7 @@ Interactive OpenAPI docs are available at `http://localhost:8000/docs` (ReDoc at
 | `POST` | `/api/orders` | `customer` / `admin` (rate limited) | Create order (`Idempotency-Key` required; mismatch returns `409`) |
 | `GET` | `/api/orders/{order_id}` | Owner / Assigned / Admin | Order details, ETA, and rider location freshness |
 | `POST` | `/api/orders/{order_id}/status` | Role-gated | Legal state transition and batch cancellation |
-| `GET` | `/api/orders/{order_id}/track` | JWT (Header or `?token=`) | SSE live tracking stream |
+| `GET` | `/api/orders/{order_id}/track` | JWT (`Authorization: Bearer` header only) | SSE live tracking stream |
 | `POST` | `/api/riders/{rider_id}/location` | `rider` / `admin` (rate limited by `actor.id`) | Record rider location ping |
 | `GET` | `/api/riders/{rider_id}/offers` | `rider` / `admin` | Active pending offers for the rider |
 | `POST` | `/api/riders/{rider_id}/offers/{offer_id}/accept` | `rider` / `admin` | Atomically accept offer or linked 2-order batch |

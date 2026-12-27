@@ -1,6 +1,8 @@
 from functools import lru_cache
+import ipaddress
 import os
 import socket
+from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,6 +20,23 @@ PLACEHOLDER_WEBHOOK_SECRETS = frozenset({
     "change-me",
     "secret",
     "webhook-secret",
+})
+
+PLACEHOLDER_DB_PASSWORDS = frozenset({
+    "",
+    "tomato",
+    "postgres",
+    "password",
+    "change-me",
+    "secret",
+})
+
+PLACEHOLDER_REDIS_PASSWORDS = frozenset({
+    "",
+    "redis",
+    "password",
+    "change-me",
+    "secret",
 })
 
 
@@ -44,6 +63,7 @@ class Settings(BaseSettings):
 
     # Redis
     redis_url: str = "redis://localhost:6379/0"
+    redis_password: str = ""
     redis_socket_timeout_seconds: float = 5.0
     redis_connect_timeout_seconds: float = 5.0
     redis_health_check_interval_seconds: int = 30
@@ -59,6 +79,7 @@ class Settings(BaseSettings):
 
     # Dispatch & location settings
     dispatch_stream: str = "dispatch:orders"
+    dispatch_dlq_stream: str = "dispatch:orders:dlq"
     dispatch_group: str = "dispatch-workers"
     dispatch_consumer: str | None = None
     dispatch_search_radius_km: float = 5.0
@@ -72,6 +93,9 @@ class Settings(BaseSettings):
     worker_claim_idle_ms: int = 30_000
     worker_heartbeat_ttl_seconds: int = 30
     worker_max_concurrency: int = 4
+    worker_max_retries: int = 5
+    worker_queue_maxsize: int = 0  # 0 = auto (max(worker_max_concurrency * 2, 1))
+    worker_shutdown_timeout_seconds: float = 15.0
     rider_default_capacity: int = 2
     rider_assumed_speed_kmh: float = 25.0
     prep_buffer_minutes: int = 5
@@ -121,7 +145,7 @@ class Settings(BaseSettings):
     batch_max_delivery_detour_km: float = 1.5
     batch_candidate_limit: int = 15
 
-    # Optional external LLM
+    # Reserved / unused: support always runs deterministic grounded tool-calling
     llm_provider: str = "deterministic"
 
     @property
@@ -132,10 +156,57 @@ class Settings(BaseSettings):
     def trusted_proxy_ips_set(self) -> set[str]:
         return {ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()}
 
+    @property
+    def trusted_proxy_networks(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for entry in self.trusted_proxy_ips_set:
+            if entry == "*":
+                continue
+            try:
+                networks.append(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                continue
+        return networks
+
+    def is_trusted_proxy_ip(self, peer_ip: str | None) -> bool:
+        if not peer_ip:
+            return False
+        candidate = peer_ip.strip()
+        if not candidate or candidate == "*":
+            return False
+        if candidate in self.trusted_proxy_ips_set:
+            return True
+        try:
+            addr = ipaddress.ip_address(candidate)
+        except ValueError:
+            return False
+        return any(addr in net for net in self.trusted_proxy_networks)
+
     def resolve_dispatch_consumer(self) -> str:
         if self.dispatch_consumer and self.dispatch_consumer.strip():
             return self.dispatch_consumer.strip()
         return f"worker-{socket.gethostname()}-{os.getpid()}"
+
+
+def _validate_positive_and_ordered_settings(settings: Settings) -> None:
+    if settings.jwt_expire_minutes <= 0:
+        raise ValueError("JWT_EXPIRE_MINUTES must be > 0")
+    if settings.payment_webhook_tolerance_seconds <= 0:
+        raise ValueError("PAYMENT_WEBHOOK_TOLERANCE_SECONDS must be > 0")
+    if settings.sse_keepalive_seconds <= 0:
+        raise ValueError("SSE_KEEPALIVE_SECONDS must be > 0")
+    if settings.rider_offline_after_seconds <= 0:
+        raise ValueError("RIDER_OFFLINE_AFTER_SECONDS must be > 0")
+    if settings.dispatch_retry_max_seconds < settings.dispatch_retry_base_seconds:
+        raise ValueError("DISPATCH_RETRY_MAX_SECONDS must be >= DISPATCH_RETRY_BASE_SECONDS")
+    if settings.outbox_retry_max_seconds < settings.outbox_retry_base_seconds:
+        raise ValueError("OUTBOX_RETRY_MAX_SECONDS must be >= OUTBOX_RETRY_BASE_SECONDS")
+    if settings.worker_max_concurrency < 1:
+        raise ValueError("WORKER_MAX_CONCURRENCY must be >= 1")
+    if settings.worker_max_retries < 1:
+        raise ValueError("WORKER_MAX_RETRIES must be >= 1")
+    if settings.worker_shutdown_timeout_seconds <= 0:
+        raise ValueError("WORKER_SHUTDOWN_TIMEOUT_SECONDS must be > 0")
 
 
 def validate_production_security(
@@ -144,17 +215,42 @@ def validate_production_security(
     require_jwt: bool = True,
     require_webhook: bool = True,
 ) -> None:
-    """Fail fast in production if security configuration is unsafe.
+    """Fail fast on invalid settings and unsafe production security configuration.
 
     - ``EVAL_MODE=true`` is strictly forbidden when ``ENV=production``.
     - ``JWT_SECRET`` is required only for services issuing/verifying JWTs (API).
     - ``PAYMENT_WEBHOOK_SECRET`` is required only for services verifying webhooks (API).
+    - Placeholder DB/Redis credentials and wildcard ``TRUSTED_PROXY_IPS`` are rejected in production.
+    - Secret values are never included in error messages.
     """
+    _validate_positive_and_ordered_settings(settings)
+
     if settings.env.strip().lower() != "production":
         return
 
     if settings.eval_mode:
         raise ValueError("EVAL_MODE must be false when ENV=production")
+
+    # Validate TRUSTED_PROXY_IPS strictly in production (no wildcards, valid IP/CIDR only)
+    for entry in settings.trusted_proxy_ips_set:
+        if entry == "*":
+            raise ValueError("TRUSTED_PROXY_IPS must not contain wildcard '*' when ENV=production")
+        try:
+            ipaddress.ip_network(entry, strict=False)
+        except ValueError as exc:
+            raise ValueError("TRUSTED_PROXY_IPS contains an invalid IP or CIDR entry") from exc
+
+    # Validate DATABASE_URL does not use default/empty credentials in production
+    parsed_db = urlparse(settings.database_url or "")
+    db_pass = (parsed_db.password or "").strip()
+    if db_pass in PLACEHOLDER_DB_PASSWORDS or db_pass.lower().startswith("change-me"):
+        raise ValueError("DATABASE_URL must use a non-default password when ENV=production")
+
+    # Validate Redis authentication is configured in production
+    parsed_redis = urlparse(settings.redis_url or "")
+    redis_pass = (parsed_redis.password or settings.redis_password or "").strip()
+    if redis_pass in PLACEHOLDER_REDIS_PASSWORDS or redis_pass.lower().startswith("change-me"):
+        raise ValueError("Redis password must be set via REDIS_URL or REDIS_PASSWORD when ENV=production")
 
     if require_jwt:
         secret = (settings.jwt_secret or "").strip()

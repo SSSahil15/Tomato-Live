@@ -6,9 +6,11 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
       POSTGRES_DB: ${POSTGRES_DB:-tomato}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "${POSTGRES_BIND_HOST:-127.0.0.1}:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tomato} -d ${POSTGRES_DB:-tomato}"]
       interval: 5s
@@ -18,13 +20,26 @@ services:
 
   redis:
     image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     ports:
-      - "127.0.0.1:6379:6379"
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+      - "${REDIS_BIND_HOST:-127.0.0.1}:6379:6379"
+    command:
+      [
+        "sh",
+        "-c",
+        "if [ -n \"$REDIS_PASSWORD\" ]; then exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass \"$REDIS_PASSWORD\"; else exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction; fi",
+      ]
     volumes:
       - redis_data:/data
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          "if [ -n \"$REDIS_PASSWORD\" ]; then REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping; else redis-cli ping; fi",
+        ]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -35,6 +50,8 @@ services:
     command: ["alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+    networks:
+      - backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,18 +59,53 @@ services:
 
   api:
     build: .
-    command: ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1}"]
+    command:
+      [
+        "sh",
+        "-c",
+        "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-${TRUSTED_PROXY_IPS:-127.0.0.1,172.16.0.0/12}}",
+      ]
     environment:
       APP_NAME: Tomato Live
       ENV: ${ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       PORT: ${PORT:-8000}
       EVAL_MODE: ${EVAL_MODE:-false}
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:8000}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:8000,http://localhost:8080}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_SOCKET_TIMEOUT_SECONDS: ${REDIS_SOCKET_TIMEOUT_SECONDS:-5.0}
+      REDIS_CONNECT_TIMEOUT_SECONDS: ${REDIS_CONNECT_TIMEOUT_SECONDS:-5.0}
+      REDIS_HEALTH_CHECK_INTERVAL_SECONDS: ${REDIS_HEALTH_CHECK_INTERVAL_SECONDS:-30}
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production-super-secret-key-min-32-chars}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-1440}
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      PAYMENT_WEBHOOK_TOLERANCE_SECONDS: ${PAYMENT_WEBHOOK_TOLERANCE_SECONDS:-300}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1,172.16.0.0/12}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-${TRUSTED_PROXY_IPS:-127.0.0.1,172.16.0.0/12}}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_AUTH_LOGIN: ${RATE_LIMIT_AUTH_LOGIN:-20}
+      RATE_LIMIT_AUTH_REGISTER: ${RATE_LIMIT_AUTH_REGISTER:-10}
+      RATE_LIMIT_AUTH_WINDOW_SECONDS: ${RATE_LIMIT_AUTH_WINDOW_SECONDS:-60}
+      RATE_LIMIT_ORDERS_CREATE: ${RATE_LIMIT_ORDERS_CREATE:-120}
+      RATE_LIMIT_ORDERS_WINDOW_SECONDS: ${RATE_LIMIT_ORDERS_WINDOW_SECONDS:-60}
+      RATE_LIMIT_RIDER_LOCATION: ${RATE_LIMIT_RIDER_LOCATION:-120}
+      RATE_LIMIT_RIDER_LOCATION_WINDOW_SECONDS: ${RATE_LIMIT_RIDER_LOCATION_WINDOW_SECONDS:-60}
+      RATE_LIMIT_SUPPORT_ASK: ${RATE_LIMIT_SUPPORT_ASK:-30}
+      RATE_LIMIT_SUPPORT_WINDOW_SECONDS: ${RATE_LIMIT_SUPPORT_WINDOW_SECONDS:-60}
+      RATE_LIMIT_PAYMENT_WEBHOOK: ${RATE_LIMIT_PAYMENT_WEBHOOK:-300}
+      RATE_LIMIT_WEBHOOK_WINDOW_SECONDS: ${RATE_LIMIT_WEBHOOK_WINDOW_SECONDS:-60}
+      SSE_KEEPALIVE_SECONDS: ${SSE_KEEPALIVE_SECONDS:-15}
+      DELAY_PAYMENT_GRACE_SECONDS: ${DELAY_PAYMENT_GRACE_SECONDS:-120}
+      DELAY_ACCEPT_THRESHOLD_SECONDS: ${DELAY_ACCEPT_THRESHOLD_SECONDS:-300}
+      DELAY_READY_THRESHOLD_SECONDS: ${DELAY_READY_THRESHOLD_SECONDS:-900}
+      DELAY_DISPATCH_THRESHOLD_SECONDS: ${DELAY_DISPATCH_THRESHOLD_SECONDS:-120}
+      DELAY_DELIVERY_THRESHOLD_SECONDS: ${DELAY_DELIVERY_THRESHOLD_SECONDS:-1200}
+      DISPATCH_STREAM: ${DISPATCH_STREAM:-dispatch:orders}
+      DISPATCH_DLQ_STREAM: ${DISPATCH_DLQ_STREAM:-dispatch:orders:dlq}
+      DISPATCH_GROUP: ${DISPATCH_GROUP:-dispatch-workers}
       DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
       DISPATCH_MAX_CANDIDATES: ${DISPATCH_MAX_CANDIDATES:-20}
       DISPATCH_CANDIDATE_HARD_LIMIT: ${DISPATCH_CANDIDATE_HARD_LIMIT:-200}
@@ -61,9 +113,26 @@ services:
       DISPATCH_RETRY_BASE_SECONDS: ${DISPATCH_RETRY_BASE_SECONDS:-10}
       DISPATCH_RETRY_MAX_SECONDS: ${DISPATCH_RETRY_MAX_SECONDS:-120}
       RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      RIDER_DEFAULT_CAPACITY: ${RIDER_DEFAULT_CAPACITY:-2}
       RIDER_ASSUMED_SPEED_KMH: ${RIDER_ASSUMED_SPEED_KMH:-25.0}
+      PREP_BUFFER_MINUTES: ${PREP_BUFFER_MINUTES:-5}
+      SURGE_ENABLED: ${SURGE_ENABLED:-true}
+      SURGE_DEMAND_WINDOW_SECONDS: ${SURGE_DEMAND_WINDOW_SECONDS:-300}
+      SURGE_MIN_READY_ORDERS: ${SURGE_MIN_READY_ORDERS:-5}
+      SURGE_RATIO_THRESHOLD: ${SURGE_RATIO_THRESHOLD:-1.5}
+      SURGE_MAX_MULTIPLIER: ${SURGE_MAX_MULTIPLIER:-3.0}
+      SURGE_DISTANCE_PENALTY_KM: ${SURGE_DISTANCE_PENALTY_KM:-1.5}
+      SURGE_CACHE_TTL_SECONDS: ${SURGE_CACHE_TTL_SECONDS:-5}
+      BATCHING_ENABLED: ${BATCHING_ENABLED:-true}
+      BATCH_MAX_PICKUP_DISTANCE_KM: ${BATCH_MAX_PICKUP_DISTANCE_KM:-1.0}
+      BATCH_MAX_DELIVERY_DETOUR_KM: ${BATCH_MAX_DELIVERY_DETOUR_KM:-1.5}
+      BATCH_CANDIDATE_LIMIT: ${BATCH_CANDIDATE_LIMIT:-15}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deterministic}
     ports:
       - "${PORT:-8000}:${PORT:-8000}"
+    networks:
+      - edge
+      - backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -86,9 +155,14 @@ services:
       ENV: ${ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
-      REDIS_URL: redis://redis:6379/0
-      DISPATCH_STREAM: dispatch:orders
-      DISPATCH_GROUP: dispatch-workers
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_SOCKET_TIMEOUT_SECONDS: ${REDIS_SOCKET_TIMEOUT_SECONDS:-5.0}
+      REDIS_CONNECT_TIMEOUT_SECONDS: ${REDIS_CONNECT_TIMEOUT_SECONDS:-5.0}
+      REDIS_HEALTH_CHECK_INTERVAL_SECONDS: ${REDIS_HEALTH_CHECK_INTERVAL_SECONDS:-30}
+      DISPATCH_STREAM: ${DISPATCH_STREAM:-dispatch:orders}
+      DISPATCH_DLQ_STREAM: ${DISPATCH_DLQ_STREAM:-dispatch:orders:dlq}
+      DISPATCH_GROUP: ${DISPATCH_GROUP:-dispatch-workers}
       DISPATCH_CONSUMER: ${DISPATCH_CONSUMER:-}
       DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
       DISPATCH_MAX_CANDIDATES: ${DISPATCH_MAX_CANDIDATES:-20}
@@ -97,10 +171,15 @@ services:
       DISPATCH_RETRY_BASE_SECONDS: ${DISPATCH_RETRY_BASE_SECONDS:-10}
       DISPATCH_RETRY_MAX_SECONDS: ${DISPATCH_RETRY_MAX_SECONDS:-120}
       RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      RIDER_DEFAULT_CAPACITY: ${RIDER_DEFAULT_CAPACITY:-2}
+      RIDER_ASSUMED_SPEED_KMH: ${RIDER_ASSUMED_SPEED_KMH:-25.0}
+      PREP_BUFFER_MINUTES: ${PREP_BUFFER_MINUTES:-5}
       WORKER_SWEEP_INTERVAL_SECONDS: ${WORKER_SWEEP_INTERVAL_SECONDS:-1.0}
       WORKER_CLAIM_IDLE_MS: ${WORKER_CLAIM_IDLE_MS:-30000}
       WORKER_HEARTBEAT_TTL_SECONDS: ${WORKER_HEARTBEAT_TTL_SECONDS:-30}
       WORKER_MAX_CONCURRENCY: ${WORKER_MAX_CONCURRENCY:-4}
+      WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-5}
+      WORKER_SHUTDOWN_TIMEOUT_SECONDS: ${WORKER_SHUTDOWN_TIMEOUT_SECONDS:-15.0}
       OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-50}
       OUTBOX_MAX_ATTEMPTS: ${OUTBOX_MAX_ATTEMPTS:-8}
       OUTBOX_RETRY_BASE_SECONDS: ${OUTBOX_RETRY_BASE_SECONDS:-5}
@@ -117,6 +196,8 @@ services:
       BATCH_MAX_PICKUP_DISTANCE_KM: ${BATCH_MAX_PICKUP_DISTANCE_KM:-1.0}
       BATCH_MAX_DELIVERY_DETOUR_KM: ${BATCH_MAX_DELIVERY_DETOUR_KM:-1.5}
       BATCH_CANDIDATE_LIMIT: ${BATCH_CANDIDATE_LIMIT:-15}
+    networks:
+      - backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -127,13 +208,18 @@ services:
     restart: unless-stopped
 
   # Optional Developer Portal (opt-in via `--profile portal` so backend-only workflows are unaffected)
+  # Connected ONLY to `edge` network — cannot reach postgres, redis, or worker directly.
   portal:
     profiles: ["portal"]
     build:
       context: ./portal
       dockerfile: Dockerfile
+    environment:
+      API_PORT: ${PORT:-8000}
     ports:
       - "${PORTAL_PORT:-8080}:8080"
+    networks:
+      - edge
     depends_on:
       api:
         condition: service_healthy
@@ -146,6 +232,14 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+
+networks:
+  # Portal <-> API facing network
+  edge:
+    driver: bridge
+  # Private backend network (API, Worker, Migrate, PostgreSQL, Redis)
+  backend:
+    driver: bridge
 
 volumes:
   postgres_data:

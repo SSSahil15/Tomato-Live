@@ -93,14 +93,27 @@ def _compute_retry_cooldown_seconds(retry_count: int) -> int:
 
 
 async def reset_waiting_orders_retry_cooldown(db: AsyncSession) -> int:
-    """Wake up unassigned READY orders waiting on retry backoff when rider availability improves."""
-    res = await db.execute(
-        update(Order)
+    """Wake up unassigned READY orders waiting on retry backoff when rider availability improves.
+
+    Locks eligible order IDs in deterministic ascending order (skipping already-locked rows)
+    so concurrent cooldown resets never deadlock.
+    """
+    ids_res = await db.execute(
+        select(Order.id)
         .where(
             Order.status == OrderStatus.READY.value,
             Order.assigned_rider_id.is_(None),
             Order.next_dispatch_retry_at.is_not(None),
         )
+        .order_by(Order.id.asc())
+        .with_for_update(skip_locked=True)
+    )
+    target_ids = [str(oid) for oid in ids_res.scalars().all()]
+    if not target_ids:
+        return 0
+    res = await db.execute(
+        update(Order)
+        .where(Order.id.in_(target_ids))
         .values(next_dispatch_retry_at=None)
         .execution_options(synchronize_session=False)
     )
@@ -391,32 +404,44 @@ async def dispatch_order_once(
                 fallback.append((dist, cand_id))
         fallback.sort(key=lambda pair: pair[0])
 
-        for cand_id, dist_km in [(cid, d) for d, cid in fallback]:
-            if not surge.surge_active and best_rider is not None:
-                break
-            rider_res = await db.execute(select(Rider).where(Rider.id == cand_id).with_for_update())
-            rider = rider_res.scalar_one_or_none()
-            if rider is None:
-                continue
-            rider_last_seen = ensure_utc(rider.last_seen_at)
-            if not rider.is_online or rider_last_seen is None or rider_last_seen < offline_cutoff:
-                rider.is_online = False
-                continue
-            reserved_load = await _get_rider_reserved_load(db, rider, now)
-            if reserved_load >= rider.capacity:
-                continue
-            score = compute_candidate_priority_score(
-                distance_km=dist_km,
-                reserved_load=reserved_load,
-                capacity=rider.capacity,
-                surge=surge,
-                distance_penalty_km=settings.surge_distance_penalty_km,
+        # Lock fallback candidate riders in deterministic sorted ID order (preventing deadlocks),
+        # bulk-count unexpired pending offers, then select best candidate by distance/surge score.
+        if fallback:
+            fallback_ids_sorted = sorted({cid for _, cid in fallback})
+            fb_riders_res = await db.execute(
+                select(Rider)
+                .where(Rider.id.in_(fallback_ids_sorted))
+                .order_by(Rider.id.asc())
+                .with_for_update()
             )
-            if best_score is None or score < best_score:
-                best_rider = rider
-                best_distance_km = dist_km
-                best_score = score
-                best_reserved_load = reserved_load
+            fb_riders_by_id = {r.id: r for r in fb_riders_res.scalars().all()}
+            fb_pending_counts = await _bulk_count_unexpired_pending_offers(db, fallback_ids_sorted, now)
+
+            for cand_id, dist_km in [(cid, d) for d, cid in fallback]:
+                if not surge.surge_active and best_rider is not None:
+                    break
+                rider = fb_riders_by_id.get(cand_id)
+                if rider is None:
+                    continue
+                rider_last_seen = ensure_utc(rider.last_seen_at)
+                if not rider.is_online or rider_last_seen is None or rider_last_seen < offline_cutoff:
+                    rider.is_online = False
+                    continue
+                reserved_load = rider.active_load + fb_pending_counts.get(rider.id, 0)
+                if reserved_load >= rider.capacity:
+                    continue
+                score = compute_candidate_priority_score(
+                    distance_km=dist_km,
+                    reserved_load=reserved_load,
+                    capacity=rider.capacity,
+                    surge=surge,
+                    distance_penalty_km=settings.surge_distance_penalty_km,
+                )
+                if best_score is None or score < best_score:
+                    best_rider = rider
+                    best_distance_km = dist_km
+                    best_score = score
+                    best_reserved_load = reserved_load
 
     order.dispatch_attempts += 1
     order.updated_at = now

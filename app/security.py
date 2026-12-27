@@ -5,7 +5,7 @@ import hmac
 import secrets
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 
@@ -98,18 +98,14 @@ async def get_current_actor(
     return decode_access_token(credentials.credentials)
 
 
-async def get_sse_actor(
-    request: Request,
-    token: str | None = Query(default=None, description="JWT token for EventSource clients"),
-) -> Actor:
+async def get_sse_actor(request: Request) -> Actor:
+    """Authenticate SSE tracking strictly via Authorization Bearer header (never URL query params)."""
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.lower().startswith("bearer "):
         raw_token = auth_header.split(" ", 1)[1].strip()
         if raw_token:
             return decode_access_token(raw_token)
-    if token:
-        return decode_access_token(token)
-    raise HTTPException(status_code=401, detail="Missing authentication token")
+    raise AppError(status_code=401, code="UNAUTHORIZED", message="Missing or invalid Authorization header")
 
 
 def require_roles(*roles: str):

@@ -72,9 +72,38 @@ async def ops_metrics_endpoint(
     offline_cutoff = now - timedelta(seconds=settings.rider_offline_after_seconds)
 
     try:
-        stream_length = await redis.xlen(settings.dispatch_stream)
+        stream_length = int(await redis.xlen(settings.dispatch_stream))
     except Exception:
         stream_length = -1
+
+    try:
+        dlq_length = int(await redis.xlen(settings.dispatch_dlq_stream))
+    except Exception:
+        dlq_length = -1
+
+    # Distinguish total stream length (XLEN) from real consumer-group pending count & lag.
+    stream_pending: int | None = None
+    stream_lag: int | None = None
+    try:
+        groups = await redis.xinfo_groups(settings.dispatch_stream)
+        for grp in groups or []:
+            grp_name = grp.get("name") if isinstance(grp, dict) else None
+            if grp_name == settings.dispatch_group:
+                if "pending" in grp and grp["pending"] is not None:
+                    stream_pending = int(grp["pending"])
+                if "lag" in grp and grp["lag"] is not None:
+                    stream_lag = int(grp["lag"])
+                break
+    except Exception:
+        pass
+
+    if stream_pending is None:
+        try:
+            pend = await redis.xpending(settings.dispatch_stream, settings.dispatch_group)
+            if isinstance(pend, dict) and pend.get("pending") is not None:
+                stream_pending = int(pend["pending"])
+        except Exception:
+            pass
 
     redis_memory: dict[str, int | float | None] = {
         "used_memory_bytes": None,
@@ -113,6 +142,29 @@ async def ops_metrics_endpoint(
     oldest_dt = ensure_utc(oldest_pending)
     oldest_age_seconds = max(0, int((now - oldest_dt).total_seconds())) if oldest_dt else 0
 
+    stale_proc_cutoff = now - timedelta(seconds=settings.outbox_claim_timeout_seconds)
+    oldest_processing = (
+        await db.execute(
+            select(func.min(func.coalesce(OutboxEvent.locked_at, OutboxEvent.created_at))).where(
+                OutboxEvent.status == "PROCESSING"
+            )
+        )
+    ).scalar_one_or_none()
+    oldest_proc_dt = ensure_utc(oldest_processing)
+    oldest_proc_age_seconds = max(0, int((now - oldest_proc_dt).total_seconds())) if oldest_proc_dt else 0
+
+    stale_processing_count = int(
+        (
+            await db.execute(
+                select(func.count(OutboxEvent.id)).where(
+                    OutboxEvent.status == "PROCESSING",
+                    func.coalesce(OutboxEvent.locked_at, OutboxEvent.created_at) <= stale_proc_cutoff,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+
     offer_counts_res = await db.execute(
         select(DispatchOffer.status, func.count(DispatchOffer.id)).group_by(DispatchOffer.status)
     )
@@ -145,14 +197,20 @@ async def ops_metrics_endpoint(
 
     return {
         "dispatch_stream_length": stream_length,
+        "dispatch_stream_pending": stream_pending,
+        "dispatch_stream_lag": stream_lag,
+        "dispatch_dlq_length": dlq_length,
         "redis_memory": redis_memory,
         "active_workers": len(worker_keys),
         "worker_heartbeats": worker_keys,
         "outbox_counts": outbox_counts,
         "oldest_pending_outbox_age_seconds": oldest_age_seconds,
+        "oldest_processing_outbox_age_seconds": oldest_proc_age_seconds,
+        "stale_processing_outbox_count": stale_processing_count,
         "pending_offers": offer_counts.get("PENDING", 0),
         "expired_offers": offer_counts.get("EXPIRED", 0),
         "online_riders": online_riders,
         "stale_riders": stale_riders,
+        "support_engine": "deterministic_rules",
         "surge": surge.to_dict(),
     }

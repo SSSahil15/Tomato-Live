@@ -46,16 +46,29 @@ class RateLimitResult:
 
 
 def extract_client_ip(request: Request) -> str:
-    """Safely determine client IP, trusting X-Forwarded-For only from configured proxies."""
+    """Safely determine client IP, trusting forwarded headers only from configured proxies.
+
+    Walks ``X-Forwarded-For`` right-to-left and returns the first IP that is not itself a
+    configured trusted proxy. This prevents spoofing via client-supplied leftmost entries
+    when behind a trusted reverse proxy chain.
+    """
     settings = get_settings()
     peer_ip = request.client.host if request.client and request.client.host else "unknown"
-    if peer_ip in settings.trusted_proxy_ips_set:
-        xff = request.headers.get("X-Forwarded-For")
-        if xff:
-            # First IP in X-Forwarded-For is the original client as set by the trusted proxy chain
-            first_ip = xff.split(",")[0].strip()
-            if first_ip:
-                return first_ip
+    if not settings.is_trusted_proxy_ip(peer_ip):
+        return peer_ip
+
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            if not settings.is_trusted_proxy_ip(hop):
+                return hop
+        if hops:
+            return hops[0]
+
+    x_real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if x_real_ip:
+        return x_real_ip
     return peer_ip
 
 

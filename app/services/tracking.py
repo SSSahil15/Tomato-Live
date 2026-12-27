@@ -16,7 +16,7 @@ from app.config import get_settings
 from app.db import get_session_factory
 from app.redis_client import order_track_channel
 from app.security import Actor
-from app.services.orders import get_order_by_id
+from app.services.orders import get_order_by_id, sanitize_batch_payload
 
 
 def format_sse(event: str, data: dict) -> str:
@@ -75,6 +75,9 @@ async def stream_order_tracking(
             except (TypeError, json.JSONDecodeError):
                 event_name = "update"
                 payload = {"raw": str(raw_data)}
+
+            if isinstance(payload, dict):
+                payload = sanitize_batch_payload(payload, actor.role)
 
             yield format_sse(event_name, payload)
             emitted += 1

@@ -47,22 +47,38 @@ async def test_public_admin_registration_rejected_and_other_roles_succeed(client
 def test_production_security_validation_eval_jwt_and_webhook():
     strong_jwt = "j" * 40
     strong_wh = "whsec_live_" + "w" * 32
+    strong_db = "postgresql+asyncpg://produser:S3cureDbPass!2026@db:5432/tomato_prod"
+    strong_redis = "S3cureRedisPass!2026"
 
     # EVAL_MODE=true forbidden in production (even for worker!)
     with pytest.raises(ValueError, match="EVAL_MODE"):
         validate_production_security(
-            Settings(env="production", eval_mode=True, jwt_secret=strong_jwt, payment_webhook_secret=strong_wh)
+            Settings(
+                env="production",
+                eval_mode=True,
+                jwt_secret=strong_jwt,
+                payment_webhook_secret=strong_wh,
+                database_url=strong_db,
+                redis_password=strong_redis,
+            )
         )
     with pytest.raises(ValueError, match="EVAL_MODE"):
         validate_production_security(
-            Settings(env="production", eval_mode=True),
+            Settings(env="production", eval_mode=True, database_url=strong_db, redis_password=strong_redis),
             require_jwt=False,
             require_webhook=False,
         )
 
     # Worker in production does NOT require JWT or webhook secrets
     validate_production_security(
-        Settings(env="production", eval_mode=False, jwt_secret="", payment_webhook_secret=""),
+        Settings(
+            env="production",
+            eval_mode=False,
+            jwt_secret="",
+            payment_webhook_secret="",
+            database_url=strong_db,
+            redis_password=strong_redis,
+        ),
         require_jwt=False,
         require_webhook=False,
     )
@@ -71,12 +87,26 @@ def test_production_security_validation_eval_jwt_and_webhook():
     for bad_wh in ("", "whsec_aiopen_r2_test", "whsec_test", "short", "change-me-" + "x" * 25):
         with pytest.raises(ValueError, match="PAYMENT_WEBHOOK_SECRET"):
             validate_production_security(
-                Settings(env="production", eval_mode=False, jwt_secret=strong_jwt, payment_webhook_secret=bad_wh)
+                Settings(
+                    env="production",
+                    eval_mode=False,
+                    jwt_secret=strong_jwt,
+                    payment_webhook_secret=bad_wh,
+                    database_url=strong_db,
+                    redis_password=strong_redis,
+                )
             )
 
     # Valid production config passes
     validate_production_security(
-        Settings(env="production", eval_mode=False, jwt_secret=strong_jwt, payment_webhook_secret=strong_wh)
+        Settings(
+            env="production",
+            eval_mode=False,
+            jwt_secret=strong_jwt,
+            payment_webhook_secret=strong_wh,
+            database_url=strong_db,
+            redis_password=strong_redis,
+        )
     )
 
 

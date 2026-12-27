@@ -19,6 +19,28 @@ from app.services.auth import ensure_utc
 from app.services.outbox import enqueue_outbox_event
 from app.state_machine import OfferStatus, OrderStatus, UserRole, validate_transition
 
+_PRIVATE_BATCH_FIELDS = frozenset({
+    "batch_id",
+    "batch_sequence",
+    "batch_route_stops",
+    "batched_order_id",
+    "batched_order_ids",
+    "cancelled_order_id",
+    "best_route",
+})
+
+
+def can_view_batch_details(actor_role: str | None) -> bool:
+    """Only the assigned rider and admins may view full multi-order batch metadata."""
+    return actor_role in (UserRole.RIDER.value, UserRole.ADMIN.value)
+
+
+def sanitize_batch_payload(payload: dict | None, actor_role: str | None) -> dict | None:
+    """Strip cross-order batch metadata for customers and restaurants."""
+    if payload is None or can_view_batch_details(actor_role):
+        return payload
+    return {k: v for k, v in payload.items() if k not in _PRIVATE_BATCH_FIELDS}
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -100,7 +122,12 @@ async def get_rider_location_snapshot(
     return None
 
 
-async def build_order_response(db: AsyncSession, redis: Redis, order: Order) -> OrderResponse:
+async def build_order_response(
+    db: AsyncSession,
+    redis: Redis,
+    order: Order,
+    actor_role: str | None = None,
+) -> OrderResponse:
     settings = get_settings()
     rider_loc = await get_rider_location_snapshot(db, redis, order.assigned_rider_id)
     # Never treat stale/last-known coordinates as current live position for ETA
@@ -113,6 +140,7 @@ async def build_order_response(db: AsyncSession, redis: Redis, order: Order) -> 
         speed_kmh=settings.rider_assumed_speed_kmh,
         prep_buffer_minutes=settings.prep_buffer_minutes,
     )
+    include_batch = can_view_batch_details(actor_role)
     return OrderResponse(
         id=order.id,
         customer_id=order.customer_id,
@@ -131,9 +159,9 @@ async def build_order_response(db: AsyncSession, redis: Redis, order: Order) -> 
         eta_seconds=eta,
         rider_location=rider_loc,
         dispatch_attempts=order.dispatch_attempts,
-        batch_id=order.batch_id,
-        batch_sequence=order.batch_sequence,
-        batch_route_stops=order.batch_route_stops,
+        batch_id=order.batch_id if include_batch else None,
+        batch_sequence=order.batch_sequence if include_batch else None,
+        batch_route_stops=order.batch_route_stops if include_batch else None,
         simulation_run_id=order.simulation_run_id,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -164,8 +192,57 @@ async def _ensure_order_access(db: AsyncSession, order: Order, actor: Actor) -> 
     raise AppError(status_code=403, code="FORBIDDEN", message="You do not have access to this order")
 
 
-def _validate_idempotency_match(existing_order: Order, fingerprint: str) -> None:
-    if existing_order.idempotency_fingerprint and existing_order.idempotency_fingerprint != fingerprint:
+def _normalize_order_items_for_compare(items: list[dict] | None) -> list[dict]:
+    normalized: list[dict] = []
+    for item in items or []:
+        raw_price = item.get("unit_price", "0.00")
+        normalized.append(
+            {
+                "name": item.get("name"),
+                "quantity": int(item.get("quantity", 0)),
+                "unit_price": str(Decimal(str(raw_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            }
+        )
+    return normalized
+
+
+def _legacy_payload_matches_order(existing_order: Order, payload: CreateOrderRequest) -> bool:
+    """Compare incoming payload against durable columns for pre-0005 rows with NULL fingerprint."""
+    payload_items = [
+        {
+            "name": item.name,
+            "quantity": int(item.quantity),
+            "unit_price": str(item.unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        }
+        for item in payload.items
+    ]
+    return (
+        existing_order.restaurant_id == payload.restaurant_id
+        and (existing_order.currency or "").upper() == payload.currency.upper()
+        and float(existing_order.delivery_lat) == float(payload.delivery_lat)
+        and float(existing_order.delivery_lng) == float(payload.delivery_lng)
+        and existing_order.delivery_address == payload.delivery_address
+        and existing_order.notes == payload.notes
+        and existing_order.simulation_run_id == payload.simulation_run_id
+        and _normalize_order_items_for_compare(existing_order.items) == payload_items
+    )
+
+
+def _validate_idempotency_match(
+    existing_order: Order,
+    fingerprint: str,
+    payload: CreateOrderRequest,
+) -> None:
+    if existing_order.idempotency_fingerprint is not None:
+        if existing_order.idempotency_fingerprint != fingerprint:
+            raise AppError(
+                status_code=409,
+                code="IDEMPOTENCY_KEY_REUSED",
+                message="Idempotency-Key was already used with a different request payload",
+            )
+        return
+    # Legacy row created before idempotency_fingerprint column existed: compare durable columns.
+    if not _legacy_payload_matches_order(existing_order, payload):
         raise AppError(
             status_code=409,
             code="IDEMPOTENCY_KEY_REUSED",
@@ -195,8 +272,8 @@ async def create_order(
     )
     existing_order = existing.scalar_one_or_none()
     if existing_order is not None:
-        _validate_idempotency_match(existing_order, fingerprint)
-        return await build_order_response(db, redis, existing_order), False
+        _validate_idempotency_match(existing_order, fingerprint, payload)
+        return await build_order_response(db, redis, existing_order, actor_role=actor.role), False
 
     restaurant = await db.get(Restaurant, payload.restaurant_id)
     if restaurant is None:
@@ -271,12 +348,12 @@ async def create_order(
         )
         existing_order = existing.scalar_one_or_none()
         if existing_order is not None:
-            _validate_idempotency_match(existing_order, fingerprint)
-            return await build_order_response(db, redis, existing_order), False
+            _validate_idempotency_match(existing_order, fingerprint, payload)
+            return await build_order_response(db, redis, existing_order, actor_role=actor.role), False
         raise
 
     # Transactional outbox row is the single reliable publisher for order_created status_update.
-    return await build_order_response(db, redis, order), True
+    return await build_order_response(db, redis, order, actor_role=actor.role), True
 
 
 async def get_order_by_id(
@@ -289,7 +366,7 @@ async def get_order_by_id(
     if order is None:
         raise AppError(status_code=404, code="NOT_FOUND", message="Order not found")
     await _ensure_order_access(db, order, actor)
-    return await build_order_response(db, redis, order)
+    return await build_order_response(db, redis, order, actor_role=actor.role)
 
 
 async def update_order_status(
@@ -306,38 +383,64 @@ async def update_order_status(
     #   1. All affected Orders (sorted by id ASC)
     #   2. All affected Riders (sorted by id ASC)
     #   3. All affected DispatchOffers in one query (sorted by id ASC)
+    # If accepted batch membership changed between pre-read and row lock, roll back and retry.
     batch_ids_hint: set[str] = set()
-    affected_order_ids: set[str] = {order_id}
-    if payload.status == OrderStatus.CANCELLED.value:
-        meta_offers = await db.execute(
-            select(DispatchOffer.batch_id).where(
-                DispatchOffer.order_id == order_id,
-                DispatchOffer.status == OfferStatus.PENDING.value,
-                DispatchOffer.batch_id.is_not(None),
-            )
-        )
-        batch_ids_hint = {str(b) for b in meta_offers.scalars().all() if b is not None}
-        if batch_ids_hint:
-            sib_ids_res = await db.execute(
-                select(DispatchOffer.order_id).where(
-                    DispatchOffer.batch_id.in_(batch_ids_hint),
+    accepted_batch_id_hint: str | None = None
+    locked_orders_by_id: dict[str, Order] = {}
+    order: Order | None = None
+    max_lock_attempts = 3 if payload.status == OrderStatus.CANCELLED.value else 1
+
+    for attempt in range(max_lock_attempts):
+        batch_ids_hint = set()
+        accepted_batch_id_hint = None
+        affected_order_ids: set[str] = {order_id}
+        if payload.status == OrderStatus.CANCELLED.value:
+            meta_order_res = await db.execute(select(Order.batch_id).where(Order.id == order_id))
+            accepted_batch_id_hint = meta_order_res.scalar_one_or_none()
+            if accepted_batch_id_hint:
+                batch_sib_res = await db.execute(
+                    select(Order.id).where(Order.batch_id == accepted_batch_id_hint)
+                )
+                affected_order_ids.update(str(oid) for oid in batch_sib_res.scalars().all())
+
+            meta_offers = await db.execute(
+                select(DispatchOffer.batch_id).where(
+                    DispatchOffer.order_id == order_id,
                     DispatchOffer.status == OfferStatus.PENDING.value,
+                    DispatchOffer.batch_id.is_not(None),
                 )
             )
-            affected_order_ids.update(str(oid) for oid in sib_ids_res.scalars().all())
+            batch_ids_hint = {str(b) for b in meta_offers.scalars().all() if b is not None}
+            if batch_ids_hint:
+                sib_ids_res = await db.execute(
+                    select(DispatchOffer.order_id).where(
+                        DispatchOffer.batch_id.in_(batch_ids_hint),
+                        DispatchOffer.status == OfferStatus.PENDING.value,
+                    )
+                )
+                affected_order_ids.update(str(oid) for oid in sib_ids_res.scalars().all())
 
-    sorted_order_ids = sorted(affected_order_ids)
-    locked_orders_res = await db.execute(
-        select(Order)
-        .where(Order.id.in_(sorted_order_ids))
-        .order_by(Order.id.asc())
-        .with_for_update()
-    )
-    locked_orders_by_id = {o.id: o for o in locked_orders_res.scalars().all()}
-    order = locked_orders_by_id.get(order_id)
-    if order is None:
-        await db.rollback()
-        raise AppError(status_code=404, code="NOT_FOUND", message="Order not found")
+        sorted_order_ids = sorted(affected_order_ids)
+        locked_orders_res = await db.execute(
+            select(Order)
+            .where(Order.id.in_(sorted_order_ids))
+            .order_by(Order.id.asc())
+            .with_for_update()
+        )
+        locked_orders_by_id = {o.id: o for o in locked_orders_res.scalars().all()}
+        order = locked_orders_by_id.get(order_id)
+        if order is None:
+            await db.rollback()
+            raise AppError(status_code=404, code="NOT_FOUND", message="Order not found")
+
+        if payload.status == OrderStatus.CANCELLED.value:
+            # Relies on accept_offer() locking both orders atomically when assigning batch_id,
+            # so a sibling cannot join this order's batch without updating this row's batch_id.
+            current_batch_id = order.batch_id
+            if current_batch_id != accepted_batch_id_hint and attempt < max_lock_attempts - 1:
+                await db.rollback()
+                continue
+        break
 
     effective_actor_id = actor.id
     if actor.role == UserRole.RESTAURANT.value:
@@ -367,6 +470,7 @@ async def update_order_status(
     )
 
     now = utcnow()
+    should_reset_cooldown = False
     order.status = to_status
     order.updated_at = now
 
@@ -395,9 +499,7 @@ async def update_order_status(
             if rider and rider.active_load > 0:
                 rider.active_load -= 1
                 rider.updated_at = now
-                from app.services.dispatch import reset_waiting_orders_retry_cooldown
-
-                await reset_waiting_orders_retry_cooldown(db)
+                should_reset_cooldown = True
     elif to_status == OrderStatus.CANCELLED.value:
         order.cancelled_at = now
 
@@ -408,9 +510,50 @@ async def update_order_status(
             if rider and rider.active_load > 0:
                 rider.active_load -= 1
                 rider.updated_at = now
-                from app.services.dispatch import reset_waiting_orders_retry_cooldown
+                should_reset_cooldown = True
 
-                await reset_waiting_orders_retry_cooldown(db)
+        # Detach cancelled order and any surviving sibling orders from an accepted batch
+        # so no active route retains the cancelled order's stops or coordinates.
+        active_batch_id = order.batch_id
+        if active_batch_id:
+            order.batch_id = None
+            order.batch_sequence = None
+            order.batch_route_stops = None
+            for sib_id in sorted(locked_orders_by_id):
+                if sib_id == order.id:
+                    continue
+                sib_order = locked_orders_by_id[sib_id]
+                if sib_order.batch_id == active_batch_id:
+                    sib_order.batch_id = None
+                    sib_order.batch_sequence = None
+                    sib_order.batch_route_stops = None
+                    sib_order.updated_at = now
+                    db.add(
+                        OrderEvent(
+                            order_id=sib_id,
+                            event_type="BATCH_ORDER_DETACHED",
+                            actor_id=effective_actor_id,
+                            actor_role=actor.role,
+                            details={
+                                "batch_id": active_batch_id,
+                                "cancelled_order_id": order.id,
+                            },
+                        )
+                    )
+                    enqueue_outbox_event(
+                        db,
+                        event_type="status_update",
+                        target_kind="pubsub",
+                        target_name=order_track_channel(sib_id),
+                        order_id=sib_id,
+                        payload={
+                            "order_id": sib_id,
+                            "status": sib_order.status,
+                            "from_status": sib_order.status,
+                            "assigned_rider_id": sib_order.assigned_rider_id,
+                            "batch_detached": True,
+                        },
+                    )
 
         # Step 3: Lock ALL affected pending DispatchOffers in ONE query ordered by id ASC.
         offer_filter = DispatchOffer.order_id == order.id
@@ -484,7 +627,14 @@ async def update_order_status(
     )
 
     await db.commit()
+    if should_reset_cooldown:
+        # Reset retry cooldowns in a separate short transaction with no Order/Rider locks held
+        # to eliminate lock-order inversions and deadlocks.
+        from app.services.dispatch import reset_waiting_orders_retry_cooldown
+
+        await reset_waiting_orders_retry_cooldown(db)
+        await db.commit()
     await db.refresh(order)
 
     # Transactional outbox is the single reliable publisher for dispatch_ready & status_update.
-    return await build_order_response(db, redis, order)
+    return await build_order_response(db, redis, order, actor_role=actor.role)

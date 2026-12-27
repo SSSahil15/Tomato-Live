@@ -212,6 +212,18 @@ function redactSensitiveJsonForCurl(rawBody: string): string {
   }
 }
 
+/**
+ * POSIX-safe single-quote shell escaping.
+ * Prevents command substitution ($(), backticks), quote breakouts, backslashes,
+ * semicolons, newlines, and Unicode control surprises when pasting cURL commands.
+ */
+export function posixShellQuote(value: string): string {
+  const sanitized = value.replace(/\0/g, '');
+  return `'${sanitized.replace(/'/g, "'\\''")}'`;
+}
+
+const SENSITIVE_HEADER_PATTERN = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-signature)$/i;
+
 export function buildSafeCurlCommand(
   endpoint: ParsedEndpoint,
   urlPath: string,
@@ -219,25 +231,33 @@ export function buildSafeCurlCommand(
   bodyText: string,
 ): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8000';
-  const parts: string[] = [`curl -X ${endpoint.method} "${origin}${urlPath}"`];
+  const fullUrl = `${origin}${urlPath}`;
+  const parts: string[] = [`curl -X ${posixShellQuote(endpoint.method)}`];
 
   if (endpoint.requiresAuth) {
-    parts.push('  -H "Authorization: Bearer <ACCESS_TOKEN>"');
+    parts.push(`  -H ${posixShellQuote('Authorization: Bearer <ACCESS_TOKEN>')}`);
   }
   for (const [name, value] of Object.entries(headerValues)) {
+    const cleanName = name.trim();
     const trimmed = value.trim();
-    if (!trimmed) {
+    if (!cleanName || !trimmed) {
       continue;
     }
-    const safeVal = /authorization|signature/i.test(name) ? `<${name.toUpperCase()}>` : trimmed;
-    parts.push(`  -H "${name}: ${safeVal}"`);
+    const safeVal =
+      SENSITIVE_HEADER_PATTERN.test(cleanName) || /secret|token|password|signature/i.test(cleanName)
+        ? `<${cleanName.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}>`
+        : trimmed;
+    parts.push(`  -H ${posixShellQuote(`${cleanName}: ${safeVal}`)}`);
   }
 
   if (endpoint.method !== 'GET' && endpoint.method !== 'DELETE' && bodyText.trim()) {
-    parts.push('  -H "Content-Type: application/json"');
-    const redacted = redactSensitiveJsonForCurl(bodyText.trim()).replace(/'/g, "'\\''");
-    parts.push(`  -d '${redacted}'`);
+    parts.push(`  -H ${posixShellQuote('Content-Type: application/json')}`);
+    const redacted = redactSensitiveJsonForCurl(bodyText.trim());
+    parts.push(`  -d ${posixShellQuote(redacted)}`);
   }
+
+  // Use `--` before the URL so a leading hyphen can never be parsed as a curl flag.
+  parts.push(`  -- ${posixShellQuote(fullUrl)}`);
 
   return parts.join(' \\\n');
 }

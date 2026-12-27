@@ -17,7 +17,7 @@ from app.models import DispatchOffer, Order, OrderEvent, Restaurant, Rider
 from app.schemas import DelayClassification, SupportAskResponse, SupportToolCall
 from app.security import Actor
 from app.services.auth import ensure_utc
-from app.services.orders import _ensure_order_access, get_rider_location_snapshot
+from app.services.orders import _ensure_order_access, get_rider_location_snapshot, sanitize_batch_payload
 from app.state_machine import OrderStatus, PaymentStatus
 
 
@@ -54,7 +54,12 @@ async def tool_get_order_details(db: AsyncSession, order: Order) -> dict[str, An
     }
 
 
-async def tool_get_order_timeline(db: AsyncSession, order_id: str, limit: int = 50) -> dict[str, Any]:
+async def tool_get_order_timeline(
+    db: AsyncSession,
+    order_id: str,
+    limit: int = 50,
+    actor_role: str | None = None,
+) -> dict[str, Any]:
     res = await db.execute(
         select(OrderEvent)
         .where(OrderEvent.order_id == order_id)
@@ -68,7 +73,7 @@ async def tool_get_order_timeline(db: AsyncSession, order_id: str, limit: int = 
             "to_status": ev.to_status,
             "actor_role": ev.actor_role,
             "created_at": ev.created_at.isoformat() if ev.created_at else None,
-            "details": ev.details,
+            "details": sanitize_batch_payload(ev.details, actor_role) if isinstance(ev.details, dict) else ev.details,
         }
         for ev in res.scalars().all()
     ]
@@ -355,7 +360,7 @@ async def answer_support_question(
     details = await tool_get_order_details(db, order)
     tool_calls.append(SupportToolCall(tool="get_order_details", arguments={"order_id": order.id}, result=details))
 
-    timeline = await tool_get_order_timeline(db, order.id)
+    timeline = await tool_get_order_timeline(db, order.id, actor_role=actor.role)
     tool_calls.append(SupportToolCall(tool="get_order_timeline", arguments={"order_id": order.id}, result=timeline))
 
     dispatch_info = await tool_get_dispatch_attempts(db, order.id)
@@ -390,13 +395,87 @@ async def list_delayed_orders_for_ops(
     redis: Redis,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Bulk-load active orders, dispatch offer counts, and rider staleness (no N+1 queries)."""
-    from sqlalchemy import func
+    """Query delayed active orders directly via SQL time thresholds and error flags (no N+1)."""
+    from datetime import timedelta
+    from sqlalchemy import and_, case, func, or_
+
+    settings = get_settings()
+    now = utcnow()
+    pay_cutoff = now - timedelta(seconds=settings.delay_payment_grace_seconds)
+    accept_cutoff = now - timedelta(seconds=settings.delay_accept_threshold_seconds)
+    ready_cutoff = now - timedelta(seconds=settings.delay_ready_threshold_seconds)
+    dispatch_cutoff = now - timedelta(seconds=settings.delay_dispatch_threshold_seconds)
+    delivery_cutoff = now - timedelta(seconds=settings.delay_delivery_threshold_seconds)
+    offline_cutoff = now - timedelta(seconds=settings.rider_offline_after_seconds)
+
+    # Subqueries avoid loading arbitrary ON_TRACK orders ahead of genuinely delayed ones.
+    orders_with_failed_offers = (
+        select(DispatchOffer.order_id)
+        .where(DispatchOffer.status.in_(["EXPIRED", "DECLINED"]))
+        .scalar_subquery()
+    )
+    stale_rider_ids = (
+        select(Rider.id)
+        .where(Rider.last_seen_at.is_not(None), Rider.last_seen_at < offline_cutoff)
+        .scalar_subquery()
+    )
+
+    delay_candidate_filter = or_(
+        and_(Order.status == OrderStatus.PLACED.value, Order.payment_status == PaymentStatus.FAILED.value),
+        and_(
+            Order.status == OrderStatus.PLACED.value,
+            Order.payment_status == PaymentStatus.PENDING.value,
+            Order.created_at <= pay_cutoff,
+        ),
+        and_(
+            Order.status == OrderStatus.PLACED.value,
+            Order.payment_status == PaymentStatus.SUCCEEDED.value,
+            func.coalesce(Order.paid_at, Order.created_at) <= accept_cutoff,
+        ),
+        and_(
+            Order.status == OrderStatus.ACCEPTED.value,
+            func.coalesce(Order.accepted_at, Order.created_at) <= ready_cutoff,
+        ),
+        and_(
+            Order.status == OrderStatus.READY.value,
+            Order.assigned_rider_id.is_(None),
+            or_(
+                Order.last_dispatch_error.is_not(None),
+                func.coalesce(Order.ready_at, Order.created_at) <= dispatch_cutoff,
+                Order.id.in_(orders_with_failed_offers),
+            ),
+        ),
+        and_(
+            Order.assigned_rider_id.is_not(None),
+            Order.status.in_([OrderStatus.READY.value, OrderStatus.PICKED_UP.value]),
+            or_(
+                Order.assigned_rider_id.in_(stale_rider_ids),
+                and_(
+                    Order.status == OrderStatus.PICKED_UP.value,
+                    func.coalesce(Order.picked_up_at, Order.assigned_at) <= delivery_cutoff,
+                ),
+            ),
+        ),
+    )
+
+    priority_expr = case(
+        (
+            or_(
+                Order.payment_status == PaymentStatus.FAILED.value,
+                Order.last_dispatch_error.is_not(None),
+            ),
+            0,
+        ),
+        else_=1,
+    )
 
     res = await db.execute(
         select(Order)
-        .where(Order.status.notin_([OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value]))
-        .order_by(Order.created_at.asc())
+        .where(
+            Order.status.notin_([OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value]),
+            delay_candidate_filter,
+        )
+        .order_by(priority_expr.asc(), Order.created_at.asc())
         .limit(limit)
     )
     orders = res.scalars().all()
@@ -448,4 +527,11 @@ async def list_delayed_orders_for_ops(
                     "delay_classification": delay.model_dump(),
                 }
             )
-    return items
+    severity_rank = {"high": 0, "medium": 1, "low": 2, "none": 3}
+    items.sort(
+        key=lambda item: (
+            severity_rank.get(item["delay_classification"]["severity"], 3),
+            -item["delay_classification"]["elapsed_seconds"],
+        )
+    )
+    return items[:limit]

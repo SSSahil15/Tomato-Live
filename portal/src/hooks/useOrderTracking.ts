@@ -12,7 +12,30 @@ import type {
 const MAX_RETRIES = 5;
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 15_000;
+const MAX_RETRY_AFTER_MS = 60_000;
 const MAX_EVENTS_KEPT = 200;
+
+export function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(Math.max(secs * 1_000, 1_000), MAX_RETRY_AFTER_MS);
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return Math.min(Math.max(delta, 1_000), MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
 
 function extractLocation(raw: unknown): RiderLocationView | null {
   if (!raw || typeof raw !== 'object') {
@@ -187,9 +210,13 @@ export function useOrderTracking() {
             return;
           }
 
-          // Retryable: 429 or 5xx
+          // Retryable: 429 or 5xx (respect server Retry-After header when provided)
           if (attempt < MAX_RETRIES) {
-            const delay = Math.min(BASE_BACKOFF_MS * 2 ** attempt, MAX_BACKOFF_MS);
+            const retryAfterMs =
+              response.status === 429 || response.status === 503
+                ? parseRetryAfterMs(response.headers.get('Retry-After'))
+                : null;
+            const delay = retryAfterMs ?? Math.min(BASE_BACKOFF_MS * 2 ** attempt, MAX_BACKOFF_MS);
             setConnectionState('reconnecting');
             setErrorMessage(`${detail}. Retrying in ${Math.round(delay / 1000)}s…`);
             retryTimerRef.current = window.setTimeout(() => {

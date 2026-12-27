@@ -15,6 +15,8 @@ from tests.conftest import create_signed_payment
 
 def test_production_jwt_secret_validation():
     strong_wh = "whsec_live_" + "w" * 32
+    strong_db = "postgresql+asyncpg://produser:S3cureDbPass!2026@db:5432/tomato_prod"
+    strong_redis = "S3cureRedisPass!2026"
     # Development allows default secret
     dev = Settings(env="development", jwt_secret="change-me-in-production-super-secret-key-min-32-chars")
     validate_production_security(dev)
@@ -28,7 +30,14 @@ def test_production_jwt_secret_validation():
     ):
         with pytest.raises(ValueError):
             validate_production_security(
-                Settings(env="production", eval_mode=False, jwt_secret=bad_secret, payment_webhook_secret=strong_wh)
+                Settings(
+                    env="production",
+                    eval_mode=False,
+                    jwt_secret=bad_secret,
+                    payment_webhook_secret=strong_wh,
+                    database_url=strong_db,
+                    redis_password=strong_redis,
+                )
             )
 
     # Production accepts strong secret (>=32 chars, non-placeholder)
@@ -37,6 +46,8 @@ def test_production_jwt_secret_validation():
         eval_mode=False,
         jwt_secret="a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0",
         payment_webhook_secret=strong_wh,
+        database_url=strong_db,
+        redis_password=strong_redis,
     )
     validate_production_security(strong)
 

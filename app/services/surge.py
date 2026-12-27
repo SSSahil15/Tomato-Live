@@ -14,8 +14,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import Order, Rider
-from app.state_machine import OrderStatus
+from app.models import DispatchOffer, Order, Rider
+from app.state_machine import OfferStatus, OrderStatus
 
 logger = logging.getLogger("tomato.surge")
 
@@ -92,12 +92,14 @@ async def get_surge_snapshot(
     window_cutoff = now - timedelta(seconds=settings.surge_demand_window_seconds)
     offline_cutoff = now - timedelta(seconds=settings.rider_offline_after_seconds)
 
+    # Production surge excludes simulation orders so load tests do not distort real demand.
     ready_count = int(
         (
             await db.execute(
                 select(func.count(Order.id)).where(
                     Order.status == OrderStatus.READY.value,
                     Order.assigned_rider_id.is_(None),
+                    Order.simulation_run_id.is_(None),
                     or_(Order.ready_at.is_(None), Order.ready_at >= window_cutoff),
                 )
             )
@@ -105,14 +107,29 @@ async def get_surge_snapshot(
         or 0
     )
 
+    # Subtract active unexpired PENDING offer reservations from each rider's remaining capacity.
+    pending_subq = (
+        select(
+            DispatchOffer.rider_id.label("rider_id"),
+            func.count(DispatchOffer.id).label("pending_cnt"),
+        )
+        .where(
+            DispatchOffer.status == OfferStatus.PENDING.value,
+            DispatchOffer.expires_at > now,
+        )
+        .group_by(DispatchOffer.rider_id)
+        .subquery()
+    )
     avail_riders = int(
         (
             await db.execute(
-                select(func.count(Rider.id)).where(
+                select(func.count(Rider.id))
+                .outerjoin(pending_subq, Rider.id == pending_subq.c.rider_id)
+                .where(
                     and_(
                         Rider.is_online.is_(True),
                         Rider.last_seen_at >= offline_cutoff,
-                        Rider.active_load < Rider.capacity,
+                        (Rider.active_load + func.coalesce(pending_subq.c.pending_cnt, 0)) < Rider.capacity,
                     )
                 )
             )

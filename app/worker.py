@@ -30,6 +30,7 @@ from app.services.dispatch import (
     sweep_expired_offers,
     sweep_offline_riders,
 )
+from app.services.outbox import publish_pending_outbox_events
 
 logging.basicConfig(
     level=logging.INFO,
@@ -184,6 +185,10 @@ async def run_sweeper(stop_event: asyncio.Event, consumer_name: str) -> None:
         try:
             await publish_worker_heartbeat(redis, consumer_name, settings.worker_heartbeat_ttl_seconds)
             async with session_factory() as db:
+                published = await publish_pending_outbox_events(db, redis, publisher_id=consumer_name)
+                if published:
+                    logger.debug("Published %d outbox event(s)", published)
+
                 expired = await sweep_expired_offers(db, redis)
                 if expired:
                     logger.info("Swept %d expired offer(s)", expired)
@@ -210,7 +215,8 @@ async def run_sweeper(stop_event: asyncio.Event, consumer_name: str) -> None:
 async def main() -> None:
     settings = get_settings()
     logging.getLogger().setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
-    validate_production_security(settings)
+    # Worker does not issue/verify JWTs or payment webhooks.
+    validate_production_security(settings, require_jwt=False, require_webhook=False)
     consumer_name = settings.resolve_dispatch_consumer()
 
     init_engine()

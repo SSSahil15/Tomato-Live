@@ -72,6 +72,7 @@ class Rider(Base):
     last_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_lng: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    last_location_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -90,6 +91,7 @@ class Order(Base):
     restaurant_id: Mapped[str] = mapped_column(String(36), ForeignKey("restaurants.id"), nullable=False, index=True)
     assigned_rider_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("riders.id"), nullable=True, index=True)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    idempotency_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PLACED", index=True)
     payment_status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
@@ -110,6 +112,7 @@ class Order(Base):
     last_dispatch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     batch_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    batch_route_stops: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     simulation_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -166,6 +169,7 @@ class DispatchOffer(Base):
     order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
     rider_id: Mapped[str] = mapped_column(String(36), ForeignKey("riders.id", ondelete="CASCADE"), nullable=False, index=True)
     batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    batch_route_stops: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
     distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
@@ -209,3 +213,33 @@ class PaymentEvent(Base):
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     signature_timestamp: Mapped[int] = mapped_column(Integer, nullable=False)
     processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    target_kind: Mapped[str] = mapped_column(String(16), nullable=False)  # 'stream' | 'pubsub'
+    target_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    order_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "target_kind IN ('stream', 'pubsub')",
+            name="ck_outbox_events_target_kind",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'PROCESSING', 'PUBLISHED', 'FAILED')",
+            name="ck_outbox_events_status",
+        ),
+    )

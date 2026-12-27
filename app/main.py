@@ -1,8 +1,9 @@
 from contextlib import asynccontextmanager
 import logging
 from typing import Annotated
+import uuid
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -31,7 +32,7 @@ def configure_logging(level: str = "INFO") -> None:
 async def lifespan(_: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
-    validate_production_security(settings)
+    validate_production_security(settings, require_jwt=True, require_webhook=True)
     init_engine()
     await init_redis()
     logger.info("Tomato Live API started (env=%s, eval_mode=%s)", settings.env, settings.eval_mode)
@@ -67,6 +68,14 @@ def create_app() -> FastAPI:
     )
 
     register_exception_handlers(app)
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
 
     @app.get("/health", tags=["health"])
     async def health() -> dict:

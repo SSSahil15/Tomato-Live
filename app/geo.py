@@ -17,6 +17,7 @@ class BatchRouteEvaluation:
     detour_a_km: float
     detour_b_km: float
     total_detour_km: float
+    stops: list[dict]
 
 
 def evaluate_two_order_batch(
@@ -26,8 +27,13 @@ def evaluate_two_order_batch(
     b_dropoff: Tuple[float, float],
     max_pickup_distance_km: float = 1.0,
     max_delivery_detour_km: float = 1.5,
+    order_a_id: str | None = None,
+    order_b_id: str | None = None,
 ) -> BatchRouteEvaluation:
     """Evaluate genuine two-order route compatibility across all feasible pickup/dropoff sequences.
+
+    Note: Uses straight-line great-circle (Haversine) distance as a fast routing heuristic,
+    NOT turn-by-turn road network distance.
 
     Evaluates all 4 valid pickup-before-dropoff sequences:
     - A_pickup -> B_pickup -> A_dropoff -> B_dropoff
@@ -38,6 +44,9 @@ def evaluate_two_order_batch(
     Computes per-order detour compared to direct solo routes (pickup -> dropoff).
     Compatible only when pickup proximity and max per-order detour are within limits.
     """
+    a_id = order_a_id or "A"
+    b_id = order_b_id or "B"
+
     pickup_dist = haversine_km(a_pickup[0], a_pickup[1], b_pickup[0], b_pickup[1])
     solo_a = haversine_km(a_pickup[0], a_pickup[1], a_dropoff[0], a_dropoff[1])
     solo_b = haversine_km(b_pickup[0], b_pickup[1], b_dropoff[0], b_dropoff[1])
@@ -45,34 +54,61 @@ def evaluate_two_order_batch(
     b_pick_to_a_drop = haversine_km(b_pickup[0], b_pickup[1], a_dropoff[0], a_dropoff[1])
     a_pick_to_b_drop = haversine_km(a_pickup[0], a_pickup[1], b_dropoff[0], b_dropoff[1])
 
+    def _stop(seq: int, oid: str, stop_type: str, coords: Tuple[float, float]) -> dict:
+        return {"seq": seq, "order_id": oid, "type": stop_type, "lat": coords[0], "lng": coords[1]}
+
     routes = [
         (
             "A_pick->B_pick->A_drop->B_drop",
             pickup_dist + b_pick_to_a_drop + ab_drop,
             pickup_dist + b_pick_to_a_drop,
             b_pick_to_a_drop + ab_drop,
+            [
+                _stop(1, a_id, "pickup", a_pickup),
+                _stop(2, b_id, "pickup", b_pickup),
+                _stop(3, a_id, "dropoff", a_dropoff),
+                _stop(4, b_id, "dropoff", b_dropoff),
+            ],
         ),
         (
             "A_pick->B_pick->B_drop->A_drop",
             pickup_dist + solo_b + ab_drop,
             pickup_dist + solo_b + ab_drop,
             solo_b,
+            [
+                _stop(1, a_id, "pickup", a_pickup),
+                _stop(2, b_id, "pickup", b_pickup),
+                _stop(3, b_id, "dropoff", b_dropoff),
+                _stop(4, a_id, "dropoff", a_dropoff),
+            ],
         ),
         (
             "B_pick->A_pick->A_drop->B_drop",
             pickup_dist + solo_a + ab_drop,
             solo_a,
             pickup_dist + solo_a + ab_drop,
+            [
+                _stop(1, b_id, "pickup", b_pickup),
+                _stop(2, a_id, "pickup", a_pickup),
+                _stop(3, a_id, "dropoff", a_dropoff),
+                _stop(4, b_id, "dropoff", b_dropoff),
+            ],
         ),
         (
             "B_pick->A_pick->B_drop->A_drop",
             pickup_dist + a_pick_to_b_drop + ab_drop,
             a_pick_to_b_drop + ab_drop,
             pickup_dist + a_pick_to_b_drop,
+            [
+                _stop(1, b_id, "pickup", b_pickup),
+                _stop(2, a_id, "pickup", a_pickup),
+                _stop(3, b_id, "dropoff", b_dropoff),
+                _stop(4, a_id, "dropoff", a_dropoff),
+            ],
         ),
     ]
 
-    best_name, best_total, dist_a, dist_b = min(routes, key=lambda r: r[1])
+    best_name, best_total, dist_a, dist_b, best_stops = min(routes, key=lambda r: r[1])
     detour_a = max(0.0, dist_a - solo_a)
     detour_b = max(0.0, dist_b - solo_b)
     total_detour = best_total - (solo_a + solo_b)
@@ -92,6 +128,7 @@ def evaluate_two_order_batch(
         detour_a_km=round(detour_a, 3),
         detour_b_km=round(detour_b, 3),
         total_detour_km=round(total_detour, 3),
+        stops=best_stops,
     )
 
 

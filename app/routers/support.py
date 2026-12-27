@@ -53,3 +53,41 @@ async def ops_surge_endpoint(
 ) -> dict:
     snap = await get_surge_snapshot(db, redis, use_cache=True)
     return snap.to_dict()
+
+
+@router.get("/ops/metrics")
+async def ops_metrics_endpoint(
+    _: Annotated[Actor, Depends(require_roles("admin"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
+) -> dict:
+    from sqlalchemy import func, select
+    from app.models import OutboxEvent
+    from app.redis_client import WORKER_HEARTBEAT_PREFIX
+
+    settings = get_settings()
+    try:
+        stream_length = await redis.xlen(settings.dispatch_stream)
+    except Exception:
+        stream_length = -1
+
+    worker_keys: list[str] = []
+    try:
+        async for key in redis.scan_iter(match=f"{WORKER_HEARTBEAT_PREFIX}*", count=50):
+            worker_keys.append(str(key))
+    except Exception:
+        pass
+
+    outbox_res = await db.execute(
+        select(OutboxEvent.status, func.count(OutboxEvent.id)).group_by(OutboxEvent.status)
+    )
+    outbox_counts = {str(s): int(c) for s, c in outbox_res.all()}
+    surge = await get_surge_snapshot(db, redis, use_cache=True)
+
+    return {
+        "dispatch_stream_length": stream_length,
+        "active_workers": len(worker_keys),
+        "worker_heartbeats": worker_keys,
+        "outbox_counts": outbox_counts,
+        "surge": surge.to_dict(),
+    }

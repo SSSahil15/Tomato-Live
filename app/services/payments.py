@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import hmac
 import json
@@ -14,8 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.errors import AppError
 from app.models import Order, OrderEvent, PaymentEvent
-from app.redis_client import publish_order_event
+from app.redis_client import order_track_channel
 from app.schemas import PaymentWebhookPayload, PaymentWebhookResponse
+from app.services.outbox import enqueue_outbox_event
 from app.state_machine import PaymentStatus
 
 
@@ -127,21 +128,48 @@ async def process_payment_webhook(
     if order is None:
         raise AppError(status_code=404, code="NOT_FOUND", message="Order referenced in payment webhook not found")
 
+    received_amount_dec: Decimal | None = None
     if payload.type == "payment.succeeded":
-        if payload.data.amount is not None:
-            expected_total = Decimal(str(order.total)).quantize(Decimal("0.01"))
-            received_amount = Decimal(str(payload.data.amount)).quantize(Decimal("0.01"))
-            if received_amount != expected_total:
-                raise AppError(
-                    status_code=400,
-                    code="AMOUNT_MISMATCH",
-                    message="Payment amount does not match order total",
-                    details={"expected": float(expected_total), "received": float(received_amount)},
-                )
+        if payload.data.amount is None:
+            raise AppError(
+                status_code=400,
+                code="MISSING_AMOUNT",
+                message="payment.succeeded webhook must include a valid amount",
+            )
+        try:
+            received_amount_dec = Decimal(str(payload.data.amount)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        except (InvalidOperation, ValueError) as exc:
+            raise AppError(
+                status_code=400,
+                code="INVALID_AMOUNT",
+                message="Payment amount is invalid",
+            ) from exc
+
+        if received_amount_dec <= Decimal("0.00"):
+            raise AppError(
+                status_code=400,
+                code="INVALID_AMOUNT",
+                message="Payment amount must be greater than zero",
+            )
+
+        expected_total = Decimal(str(order.total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if received_amount_dec != expected_total:
+            raise AppError(
+                status_code=400,
+                code="AMOUNT_MISMATCH",
+                message="Payment amount does not match order total",
+                details={"expected": str(expected_total), "received": str(received_amount_dec)},
+            )
         order.payment_status = PaymentStatus.SUCCEEDED.value
         order.paid_at = datetime.now(timezone.utc)
         event_name = "PAYMENT_SUCCEEDED"
     elif payload.type == "payment.failed":
+        if payload.data.amount is not None:
+            received_amount_dec = Decimal(str(payload.data.amount)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
         if order.payment_status != PaymentStatus.SUCCEEDED.value:
             order.payment_status = PaymentStatus.FAILED.value
         event_name = "PAYMENT_FAILED"
@@ -152,7 +180,7 @@ async def process_payment_webhook(
         event_id=payload.id,
         order_id=order.id,
         event_type=payload.type,
-        amount=payload.data.amount,
+        amount=received_amount_dec,
         payload=parsed_json,
         signature_timestamp=sig_timestamp,
     )
@@ -165,8 +193,26 @@ async def process_payment_webhook(
             to_status=order.status,
             actor_id=None,
             actor_role="payment_webhook",
-            details={"event_id": payload.id, "amount": payload.data.amount, "type": payload.type},
+            details={
+                "event_id": payload.id,
+                "amount": str(received_amount_dec) if received_amount_dec is not None else None,
+                "type": payload.type,
+            },
         )
+    )
+    outbox_payload = {
+        "order_id": order.id,
+        "payment_status": order.payment_status,
+        "status": order.status,
+        "event_id": payload.id,
+    }
+    enqueue_outbox_event(
+        db,
+        event_type="payment_update",
+        target_kind="pubsub",
+        target_name=order_track_channel(order.id),
+        order_id=order.id,
+        payload=outbox_payload,
     )
 
     try:
@@ -181,18 +227,6 @@ async def process_payment_webhook(
             payment_status=order.payment_status,
             duplicate=True,
         )
-
-    await publish_order_event(
-        redis,
-        order.id,
-        "payment_update",
-        {
-            "order_id": order.id,
-            "payment_status": order.payment_status,
-            "status": order.status,
-            "event_id": payload.id,
-        },
-    )
 
     return PaymentWebhookResponse(
         status="processed",

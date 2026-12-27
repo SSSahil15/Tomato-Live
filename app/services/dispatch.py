@@ -135,6 +135,26 @@ async def _expire_stale_pending_for_order(db: AsyncSession, order: Order, now: d
     return None
 
 
+async def _bulk_count_unexpired_pending_offers(
+    db: AsyncSession,
+    rider_ids: list[str],
+    now: datetime,
+) -> dict[str, int]:
+    """Bulk-aggregate active unexpired PENDING dispatch offer counts for candidate riders."""
+    if not rider_ids:
+        return {}
+    res = await db.execute(
+        select(DispatchOffer.rider_id, func.count(DispatchOffer.id))
+        .where(
+            DispatchOffer.rider_id.in_(rider_ids),
+            DispatchOffer.status == OfferStatus.PENDING.value,
+            DispatchOffer.expires_at > now,
+        )
+        .group_by(DispatchOffer.rider_id)
+    )
+    return {str(rid): int(cnt) for rid, cnt in res.all()}
+
+
 async def _find_compatible_batch_partner(
     db: AsyncSession,
     primary_order: Order,
@@ -194,6 +214,8 @@ async def _find_compatible_batch_partner(
             b_dropoff=(cand.delivery_lat, cand.delivery_lng),
             max_pickup_distance_km=settings.batch_max_pickup_distance_km,
             max_delivery_detour_km=settings.batch_max_delivery_detour_km,
+            order_a_id=primary_order.id,
+            order_b_id=cand.id,
         )
         if not route_eval.compatible:
             continue
@@ -295,38 +317,50 @@ async def dispatch_order_once(
                     continue
             batch_to_check.append((rider_id, dist_km))
 
-        for rider_id, dist_km in batch_to_check:
-            if not surge.surge_active and best_rider is not None:
-                break
-
-            rider_res = await db.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
-            rider = rider_res.scalar_one_or_none()
-            if rider is None:
-                await redis.zrem(RIDER_GEO_KEY, rider_id)
-                continue
-
-            rider_last_seen = ensure_utc(rider.last_seen_at)
-            if not rider.is_online or rider_last_seen is None or rider_last_seen < offline_cutoff:
-                rider.is_online = False
-                await redis.zrem(RIDER_GEO_KEY, rider.id)
-                continue
-
-            reserved_load = await _get_rider_reserved_load(db, rider, now)
-            if reserved_load >= rider.capacity:
-                continue
-
-            score = compute_candidate_priority_score(
-                distance_km=dist_km,
-                reserved_load=reserved_load,
-                capacity=rider.capacity,
-                surge=surge,
-                distance_penalty_km=settings.surge_distance_penalty_km,
+        # Bulk-fetch and lock candidate rider rows in sorted ID order + bulk pending counts
+        # to eliminate N+1 DB queries while staying strictly deadlock-free.
+        if batch_to_check:
+            cand_ids_sorted = sorted({rid for rid, _ in batch_to_check})
+            riders_res = await db.execute(
+                select(Rider)
+                .where(Rider.id.in_(cand_ids_sorted))
+                .order_by(Rider.id.asc())
+                .with_for_update()
             )
-            if best_score is None or score < best_score:
-                best_rider = rider
-                best_distance_km = dist_km
-                best_score = score
-                best_reserved_load = reserved_load
+            riders_by_id = {r.id: r for r in riders_res.scalars().all()}
+            pending_counts = await _bulk_count_unexpired_pending_offers(db, cand_ids_sorted, now)
+
+            for rider_id, dist_km in batch_to_check:
+                if not surge.surge_active and best_rider is not None:
+                    break
+
+                rider = riders_by_id.get(rider_id)
+                if rider is None:
+                    await redis.zrem(RIDER_GEO_KEY, rider_id)
+                    continue
+
+                rider_last_seen = ensure_utc(rider.last_seen_at)
+                if not rider.is_online or rider_last_seen is None or rider_last_seen < offline_cutoff:
+                    rider.is_online = False
+                    await redis.zrem(RIDER_GEO_KEY, rider.id)
+                    continue
+
+                reserved_load = rider.active_load + pending_counts.get(rider.id, 0)
+                if reserved_load >= rider.capacity:
+                    continue
+
+                score = compute_candidate_priority_score(
+                    distance_km=dist_km,
+                    reserved_load=reserved_load,
+                    capacity=rider.capacity,
+                    surge=surge,
+                    distance_penalty_km=settings.surge_distance_penalty_km,
+                )
+                if best_score is None or score < best_score:
+                    best_rider = rider
+                    best_distance_km = dist_km
+                    best_score = score
+                    best_reserved_load = reserved_load
 
         if best_rider is not None:
             break
@@ -432,11 +466,13 @@ async def dispatch_order_once(
 
     expires_at = now + timedelta(seconds=settings.dispatch_offer_ttl_seconds)
     distance_rounded = round(best_distance_km, 3) if best_distance_km is not None else None
+    batch_stops = route_eval.stops if (batch_id and route_eval) else None
 
     offer = DispatchOffer(
         order_id=order.id,
         rider_id=best_rider.id,
         batch_id=batch_id,
+        batch_route_stops=batch_stops,
         status=OfferStatus.PENDING.value,
         distance_km=distance_rounded,
         expires_at=expires_at,
@@ -457,6 +493,7 @@ async def dispatch_order_once(
             order_id=partner_order.id,
             rider_id=best_rider.id,
             batch_id=batch_id,
+            batch_route_stops=batch_stops,
             status=OfferStatus.PENDING.value,
             distance_km=distance_rounded,
             expires_at=expires_at,
@@ -581,6 +618,7 @@ async def get_rider_offers(
                     order_id=offer.order_id,
                     status=offer.status,
                     batch_id=offer.batch_id,
+                    batch_route_stops=offer.batch_route_stops,
                     distance_km=offer.distance_km,
                     expires_at=exp,
                 )
@@ -747,8 +785,16 @@ async def accept_offer(
         )
 
     # Atomic conditional updates inside ONE transaction (all-or-nothing)
+    batch_stops = locked_offers[0].batch_route_stops if batch_id else None
     try:
         for seq_idx, oid in enumerate(sorted_order_ids, start=1):
+            # Derive sequence from actual route stop order when available
+            route_seq = seq_idx
+            if batch_stops:
+                for st in batch_stops:
+                    if st.get("order_id") == oid and st.get("type") == "pickup":
+                        route_seq = int(st.get("seq", seq_idx))
+                        break
             order_upd = await db.execute(
                 update(Order)
                 .where(
@@ -760,7 +806,8 @@ async def accept_offer(
                     assigned_rider_id=rider.id,
                     assigned_at=now,
                     batch_id=batch_id,
-                    batch_sequence=seq_idx if batch_id else None,
+                    batch_sequence=route_seq if batch_id else None,
+                    batch_route_stops=batch_stops if batch_id else None,
                     updated_at=now,
                 )
                 .execution_options(synchronize_session=False)
@@ -896,34 +943,63 @@ async def decline_offer(
     offer_id: str,
     actor: Actor,
 ) -> dict:
+    """Decline an offer (or linked batch) using the global lock order: Orders -> Rider -> Offers."""
     now = utcnow()
-    offer_res = await db.execute(select(DispatchOffer).where(DispatchOffer.id == offer_id).with_for_update())
-    offer = offer_res.scalar_one_or_none()
-    if offer is None:
+    meta_res = await db.execute(
+        select(DispatchOffer.id, DispatchOffer.order_id, DispatchOffer.rider_id, DispatchOffer.batch_id)
+        .where(DispatchOffer.id == offer_id)
+    )
+    meta = meta_res.first()
+    if meta is None:
         raise AppError(status_code=404, code="NOT_FOUND", message="Dispatch offer not found")
-    if offer.rider_id != rider_id:
+    _, primary_order_id, offer_rider_id, batch_id = meta
+    if offer_rider_id != rider_id:
         raise AppError(status_code=403, code="FORBIDDEN", message="Offer does not belong to this rider")
 
-    rider = await db.get(Rider, rider_id)
+    if batch_id is not None:
+        b_res = await db.execute(
+            select(DispatchOffer.id, DispatchOffer.order_id)
+            .where(DispatchOffer.batch_id == batch_id)
+        )
+        offer_meta_list = b_res.all()
+    else:
+        offer_meta_list = [(offer_id, primary_order_id)]
+
+    sorted_order_ids = sorted({oid for _, oid in offer_meta_list})
+    sorted_offer_ids = sorted({ofid for ofid, _ in offer_meta_list})
+
+    # 1. Lock Orders (sorted)
+    for oid in sorted_order_ids:
+        await db.execute(select(Order.id).where(Order.id == oid).with_for_update())
+
+    # 2. Lock Rider
+    rider_res = await db.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
+    rider = rider_res.scalar_one_or_none()
     if rider is None:
+        await db.rollback()
         raise AppError(status_code=404, code="NOT_FOUND", message="Rider not found")
     if actor.role != UserRole.ADMIN.value and rider.user_id != actor.id:
+        await db.rollback()
         raise AppError(status_code=403, code="FORBIDDEN", message="You can only decline your own offers")
 
-    if offer.status != OfferStatus.PENDING.value:
-        raise AppError(status_code=409, code="OFFER_NOT_PENDING", message=f"Offer status is already {offer.status}")
+    # 3. Lock Offers (sorted)
+    of_res = await db.execute(
+        select(DispatchOffer)
+        .where(DispatchOffer.id.in_(sorted_offer_ids))
+        .order_by(DispatchOffer.id.asc())
+        .with_for_update()
+    )
+    offers = of_res.scalars().all()
+    target = next((o for o in offers if o.id == offer_id), None)
+    if target is None:
+        await db.rollback()
+        raise AppError(status_code=404, code="NOT_FOUND", message="Dispatch offer not found")
+    if target.status != OfferStatus.PENDING.value:
+        status_val = target.status
+        await db.rollback()
+        raise AppError(status_code=409, code="OFFER_NOT_PENDING", message=f"Offer status is already {status_val}")
 
-    # Decline the entire batch if part of a 2-order batch, releasing both reserved slots
-    if offer.batch_id is not None:
-        b_res = await db.execute(
-            select(DispatchOffer).where(
-                DispatchOffer.batch_id == offer.batch_id,
-                DispatchOffer.status == OfferStatus.PENDING.value,
-            )
-        )
-        offers_to_decline = b_res.scalars().all()
-    else:
-        offers_to_decline = [offer]
+    offers_to_decline = [o for o in offers if o.status == OfferStatus.PENDING.value]
 
     order_ids_to_retry: list[str] = []
     for of_row in offers_to_decline:
@@ -942,14 +1018,14 @@ async def decline_offer(
                 event_type="OFFER_DECLINED",
                 actor_id=rider.id,
                 actor_role=actor.role,
-                details={"offer_id": of_row.id, "batch_id": offer.batch_id},
+                details={"offer_id": of_row.id, "batch_id": batch_id},
             )
         )
     await db.commit()
 
     for oid in order_ids_to_retry:
         await enqueue_dispatch_order(redis, oid, reason="OFFER_DECLINED")
-    return {"offer_id": offer.id, "status": "DECLINED", "batch_id": offer.batch_id}
+    return {"offer_id": offer_id, "status": "DECLINED", "batch_id": batch_id}
 
 
 async def sweep_expired_offers(db: AsyncSession, redis: Redis) -> int:
@@ -1045,7 +1121,8 @@ async def retry_unassigned_ready_orders(db: AsyncSession, redis: Redis) -> int:
     lease_until = now + timedelta(seconds=max(1, settings.dispatch_retry_base_seconds))
 
     orders_res = await db.execute(
-        select(Order).where(
+        select(Order)
+        .where(
             Order.status == OrderStatus.READY.value,
             Order.assigned_rider_id.is_(None),
             or_(
@@ -1053,6 +1130,8 @@ async def retry_unassigned_ready_orders(db: AsyncSession, redis: Redis) -> int:
                 Order.next_dispatch_retry_at <= now,
             ),
         )
+        .order_by(Order.next_dispatch_retry_at.asc().nullsfirst(), Order.ready_at.asc())
+        .limit(100)
     )
     candidates = orders_res.scalars().all()
     if not candidates:

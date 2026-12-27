@@ -18,6 +18,13 @@ def ensure_utc(dt: datetime | None) -> datetime | None:
 
 
 async def register_user(db: AsyncSession, payload: RegisterRequest) -> TokenResponse:
+    if payload.role == "admin":
+        raise AppError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="Public registration cannot create administrator accounts",
+        )
+
     existing = await db.execute(select(User).where(User.email == payload.email))
     if existing.scalar_one_or_none() is not None:
         raise AppError(status_code=409, code="EMAIL_EXISTS", message="An account with this email already exists")

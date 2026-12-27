@@ -74,9 +74,10 @@ async def track_order_sse_endpoint(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[Redis, Depends(get_redis)],
 ) -> StreamingResponse:
-    # Verify access before opening stream so 403/404 return clean JSON error envelope
+    # Verify access using the request-scoped DB session, then close it before streaming.
     await get_order_by_id(db, redis, actor, order_id)
-    generator = stream_order_tracking(db, redis, actor, order_id)
+    await db.close()
+    generator = stream_order_tracking(None, redis, actor, order_id)
     return StreamingResponse(
         generator,
         media_type="text/event-stream",

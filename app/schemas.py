@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -15,7 +16,8 @@ class RegisterRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=6, max_length=128)
     name: str = Field(..., min_length=1, max_length=255)
-    role: Literal["customer", "restaurant", "rider", "admin"] = "customer"
+    # Public registration NEVER accepts 'admin'. Use scripts/bootstrap_admin.py instead.
+    role: Literal["customer", "restaurant", "rider"] = "customer"
     # Optional fields for restaurant/rider onboarding
     restaurant_name: str | None = Field(default=None, max_length=255)
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
@@ -59,7 +61,14 @@ class MeResponse(BaseModel):
 class OrderItemInput(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     quantity: int = Field(..., ge=1, le=100)
-    unit_price: float = Field(..., ge=0.0)
+    unit_price: Decimal = Field(..., ge=Decimal("0"))
+
+    @field_validator("unit_price")
+    @classmethod
+    def ensure_finite_price(cls, v: Decimal) -> Decimal:
+        if not v.is_finite():
+            raise ValueError("unit_price must be a finite decimal number")
+        return v
 
 
 class CreateOrderRequest(BaseModel):
@@ -83,6 +92,8 @@ class RiderLocationSnapshot(BaseModel):
     lat: float
     lng: float
     last_seen_at: str | None = None
+    is_stale: bool = False
+    location_source: Literal["live", "last_known"] = "live"
 
 
 class OrderResponse(BaseModel):
@@ -107,6 +118,7 @@ class OrderResponse(BaseModel):
     dispatch_attempts: int = 0
     batch_id: str | None = None
     batch_sequence: int | None = None
+    batch_route_stops: list[dict[str, Any]] | None = None
     simulation_run_id: str | None = None
     created_at: datetime
     updated_at: datetime
@@ -126,6 +138,8 @@ class RiderLocationUpdateRequest(BaseModel):
     lng: float = Field(..., ge=-180.0, le=180.0)
     heading: float | None = Field(default=None, ge=0.0, le=360.0)
     speed_mps: float | None = Field(default=None, ge=0.0, le=100.0)
+    recorded_at: datetime | None = Field(default=None)
+    version: int | None = Field(default=None, ge=1)
 
 
 class RiderLocationUpdateResponse(BaseModel):
@@ -135,6 +149,7 @@ class RiderLocationUpdateResponse(BaseModel):
     is_online: bool
     last_seen_at: str
     active_orders_notified: int
+    ignored_out_of_order: bool = False
 
 
 class OfferItem(BaseModel):
@@ -142,6 +157,7 @@ class OfferItem(BaseModel):
     order_id: str
     status: str
     batch_id: str | None = None
+    batch_route_stops: list[dict[str, Any]] | None = None
     distance_km: float | None = None
     expires_at: datetime
 
@@ -165,7 +181,14 @@ class AcceptOfferResponse(BaseModel):
 
 class PaymentWebhookData(BaseModel):
     order_id: str
-    amount: float | None = None
+    amount: Decimal | None = Field(default=None)
+
+    @field_validator("amount")
+    @classmethod
+    def ensure_finite_amount(cls, v: Decimal | None) -> Decimal | None:
+        if v is not None and not v.is_finite():
+            raise ValueError("Payment amount must be a finite decimal number")
+        return v
 
 
 class PaymentWebhookPayload(BaseModel):

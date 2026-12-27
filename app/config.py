@@ -12,6 +12,14 @@ PLACEHOLDER_JWT_SECRETS = frozenset({
     "dev-secret",
 })
 
+PLACEHOLDER_WEBHOOK_SECRETS = frozenset({
+    "whsec_aiopen_r2_test",
+    "whsec_test",
+    "change-me",
+    "secret",
+    "webhook-secret",
+})
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -63,16 +71,25 @@ class Settings(BaseSettings):
     worker_sweep_interval_seconds: float = 1.0
     worker_claim_idle_ms: int = 30_000
     worker_heartbeat_ttl_seconds: int = 30
+    worker_max_concurrency: int = 4
     rider_default_capacity: int = 2
     rider_assumed_speed_kmh: float = 25.0
     prep_buffer_minutes: int = 5
     sse_keepalive_seconds: int = 15
 
     # Delay classification thresholds (seconds)
+    delay_payment_grace_seconds: int = 120
     delay_accept_threshold_seconds: int = 300
     delay_ready_threshold_seconds: int = 900
     delay_dispatch_threshold_seconds: int = 120
     delay_delivery_threshold_seconds: int = 1200
+
+    # Transactional outbox settings
+    outbox_batch_size: int = 50
+    outbox_max_attempts: int = 8
+    outbox_retry_base_seconds: int = 5
+    outbox_retry_max_seconds: int = 120
+    outbox_claim_timeout_seconds: int = 60
 
     # Bonus 1: Distributed Redis-backed rate limiting
     rate_limit_enabled: bool = True
@@ -120,18 +137,41 @@ class Settings(BaseSettings):
         return f"worker-{socket.gethostname()}-{os.getpid()}"
 
 
-def validate_production_security(settings: Settings) -> None:
-    """Fail fast in production if JWT_SECRET is missing, weak, or a known placeholder."""
+def validate_production_security(
+    settings: Settings,
+    *,
+    require_jwt: bool = True,
+    require_webhook: bool = True,
+) -> None:
+    """Fail fast in production if security configuration is unsafe.
+
+    - ``EVAL_MODE=true`` is strictly forbidden when ``ENV=production``.
+    - ``JWT_SECRET`` is required only for services issuing/verifying JWTs (API).
+    - ``PAYMENT_WEBHOOK_SECRET`` is required only for services verifying webhooks (API).
+    """
     if settings.env.strip().lower() != "production":
         return
 
-    secret = (settings.jwt_secret or "").strip()
-    if not secret:
-        raise ValueError("JWT_SECRET must be set when ENV=production")
-    if secret in PLACEHOLDER_JWT_SECRETS or secret.lower().startswith("change-me"):
-        raise ValueError("JWT_SECRET must not use a placeholder value when ENV=production")
-    if len(secret) < 32:
-        raise ValueError("JWT_SECRET must be at least 32 characters long when ENV=production")
+    if settings.eval_mode:
+        raise ValueError("EVAL_MODE must be false when ENV=production")
+
+    if require_jwt:
+        secret = (settings.jwt_secret or "").strip()
+        if not secret:
+            raise ValueError("JWT_SECRET must be set when ENV=production")
+        if secret in PLACEHOLDER_JWT_SECRETS or secret.lower().startswith("change-me"):
+            raise ValueError("JWT_SECRET must not use a placeholder value when ENV=production")
+        if len(secret) < 32:
+            raise ValueError("JWT_SECRET must be at least 32 characters long when ENV=production")
+
+    if require_webhook:
+        wh_secret = (settings.payment_webhook_secret or "").strip()
+        if not wh_secret:
+            raise ValueError("PAYMENT_WEBHOOK_SECRET must be set when ENV=production")
+        if wh_secret in PLACEHOLDER_WEBHOOK_SECRETS or wh_secret.lower().startswith("change-me"):
+            raise ValueError("PAYMENT_WEBHOOK_SECRET must not use a test or placeholder value when ENV=production")
+        if len(wh_secret) < 24:
+            raise ValueError("PAYMENT_WEBHOOK_SECRET must be at least 24 characters long when ENV=production")
 
 
 @lru_cache(maxsize=1)

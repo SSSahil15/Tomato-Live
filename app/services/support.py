@@ -54,11 +54,12 @@ async def tool_get_order_details(db: AsyncSession, order: Order) -> dict[str, An
     }
 
 
-async def tool_get_order_timeline(db: AsyncSession, order_id: str) -> dict[str, Any]:
+async def tool_get_order_timeline(db: AsyncSession, order_id: str, limit: int = 50) -> dict[str, Any]:
     res = await db.execute(
         select(OrderEvent)
         .where(OrderEvent.order_id == order_id)
         .order_by(OrderEvent.created_at.asc())
+        .limit(limit)
     )
     events = [
         {
@@ -74,11 +75,12 @@ async def tool_get_order_timeline(db: AsyncSession, order_id: str) -> dict[str, 
     return {"event_count": len(events), "events": events}
 
 
-async def tool_get_dispatch_attempts(db: AsyncSession, order_id: str) -> dict[str, Any]:
+async def tool_get_dispatch_attempts(db: AsyncSession, order_id: str, limit: int = 50) -> dict[str, Any]:
     res = await db.execute(
         select(DispatchOffer)
         .where(DispatchOffer.order_id == order_id)
         .order_by(DispatchOffer.created_at.asc())
+        .limit(limit)
     )
     offers = res.scalars().all()
     status_counts: dict[str, int] = {}
@@ -179,11 +181,15 @@ def tool_classify_delay_reason(
             details={"delivered_at": order.delivered_at.isoformat() if order.delivered_at else None},
         )
 
-    # Check payment pending
-    if order.payment_status != PaymentStatus.SUCCEEDED.value and order.status == OrderStatus.PLACED.value:
+    # Distinguish payment failed, payment pending within grace period, and delayed pending payment
+    if order.status == OrderStatus.PLACED.value and order.payment_status == PaymentStatus.FAILED.value:
+        reasons.append("PAYMENT_FAILED")
+        details["payment_wait_seconds"] = _seconds_between(order.created_at, now)
+    elif order.status == OrderStatus.PLACED.value and order.payment_status == PaymentStatus.PENDING.value:
         wait = _seconds_between(order.created_at, now)
-        reasons.append("PAYMENT_PENDING")
-        details["payment_wait_seconds"] = wait
+        if wait >= settings.delay_payment_grace_seconds:
+            reasons.append("PAYMENT_PENDING")
+            details["payment_wait_seconds"] = wait
 
     # Check restaurant acceptance wait
     if order.status == OrderStatus.PLACED.value and order.payment_status == PaymentStatus.SUCCEEDED.value:
@@ -275,6 +281,7 @@ def _build_grounded_answer(
     q = question.lower()
 
     reason_explanations = {
+        "PAYMENT_FAILED": "Payment failed; please retry payment so the restaurant can accept the order.",
         "PAYMENT_PENDING": f"Payment status is {payment_status}; the restaurant can accept the order only after payment succeeds.",
         "RESTAURANT_ACCEPTANCE_DELAY": "The restaurant has not yet accepted the order after payment succeeded.",
         "RESTAURANT_PREP_DELAY": "The order is still being prepared by the restaurant beyond the expected prep window.",
@@ -371,16 +378,53 @@ async def list_delayed_orders_for_ops(
     redis: Redis,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
+    """Bulk-load active orders, dispatch offer counts, and rider staleness (no N+1 queries)."""
+    from sqlalchemy import func
+
     res = await db.execute(
         select(Order)
         .where(Order.status.notin_([OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value]))
         .order_by(Order.created_at.asc())
         .limit(limit)
     )
+    orders = res.scalars().all()
+    if not orders:
+        return []
+
+    order_ids = [o.id for o in orders]
+    rider_ids = sorted({o.assigned_rider_id for o in orders if o.assigned_rider_id})
+
+    # Bulk offer status counts
+    counts_res = await db.execute(
+        select(DispatchOffer.order_id, DispatchOffer.status, func.count(DispatchOffer.id))
+        .where(DispatchOffer.order_id.in_(order_ids))
+        .group_by(DispatchOffer.order_id, DispatchOffer.status)
+    )
+    offer_counts_by_order: dict[str, dict[str, int]] = {}
+    for oid, status_val, cnt in counts_res.all():
+        offer_counts_by_order.setdefault(str(oid), {})[str(status_val)] = int(cnt)
+
+    # Bulk rider last_seen fetch
+    riders_by_id: dict[str, Rider] = {}
+    if rider_ids:
+        r_res = await db.execute(select(Rider).where(Rider.id.in_(rider_ids)))
+        riders_by_id = {r.id: r for r in r_res.scalars().all()}
+
+    now = utcnow()
     items: list[dict[str, Any]] = []
-    for order in res.scalars().all():
-        dispatch_info = await tool_get_dispatch_attempts(db, order.id)
-        location_info = await tool_get_latest_rider_location(db, redis, order)
+    for order in orders:
+        dispatch_info = {"status_counts": offer_counts_by_order.get(order.id, {})}
+        rider_row = riders_by_id.get(order.assigned_rider_id) if order.assigned_rider_id else None
+        stale_seconds = (
+            _seconds_between(ensure_utc(rider_row.last_seen_at), now)
+            if rider_row and rider_row.last_seen_at
+            else None
+        )
+        location_info = {
+            "has_rider": order.assigned_rider_id is not None,
+            "rider_id": order.assigned_rider_id,
+            "seconds_since_last_ping": stale_seconds,
+        }
         delay = tool_classify_delay_reason(order, dispatch_info, location_info)
         if delay.is_delayed:
             items.append(

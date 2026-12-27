@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 
 from redis.asyncio import Redis
-from sqlalchemy import and_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +54,57 @@ async def _find_nearest_candidates(
         else:
             candidates.append((str(item), 0.0))
     return candidates
+
+
+async def _count_unexpired_pending_offers(
+    db: AsyncSession,
+    rider_id: str,
+    now: datetime,
+) -> int:
+    """Count active (unexpired) PENDING dispatch offers reserving capacity for a rider."""
+    res = await db.execute(
+        select(func.count(DispatchOffer.id)).where(
+            DispatchOffer.rider_id == rider_id,
+            DispatchOffer.status == OfferStatus.PENDING.value,
+            DispatchOffer.expires_at > now,
+        )
+    )
+    return int(res.scalar_one() or 0)
+
+
+async def _rider_has_reserved_capacity(
+    db: AsyncSession,
+    rider: Rider,
+    now: datetime,
+) -> bool:
+    """Check whether rider has remaining capacity after accounting for active pending offers."""
+    pending_count = await _count_unexpired_pending_offers(db, rider.id, now)
+    reserved_load = rider.active_load + pending_count
+    return reserved_load < rider.capacity
+
+
+def _compute_retry_cooldown_seconds(retry_count: int) -> int:
+    """Compute bounded exponential backoff cooldown in seconds."""
+    settings = get_settings()
+    base = max(1, settings.dispatch_retry_base_seconds)
+    cap = max(base, settings.dispatch_retry_max_seconds)
+    exponent = max(0, min(retry_count - 1, 10))
+    return min(base * (2 ** exponent), cap)
+
+
+async def reset_waiting_orders_retry_cooldown(db: AsyncSession) -> int:
+    """Wake up unassigned READY orders waiting on retry backoff when rider availability improves."""
+    res = await db.execute(
+        update(Order)
+        .where(
+            Order.status == OrderStatus.READY.value,
+            Order.assigned_rider_id.is_(None),
+            Order.next_dispatch_retry_at.is_not(None),
+        )
+        .values(next_dispatch_retry_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
 
 
 async def dispatch_order_once(
@@ -155,7 +206,8 @@ async def dispatch_order_once(
             await redis.zrem(RIDER_GEO_KEY, rider.id)
             continue
 
-        if rider.active_load >= rider.capacity:
+        # Capacity reservation check while holding the rider row lock (Order -> Rider order).
+        if not await _rider_has_reserved_capacity(db, rider, now):
             continue
 
         chosen_rider = rider
@@ -165,7 +217,7 @@ async def dispatch_order_once(
     # Fallback: if Redis GEO had no match (e.g. cold cache after restart), check DB online riders
     if chosen_rider is None:
         db_riders_res = await db.execute(
-            select(Rider).where(
+            select(Rider.id, Rider.last_lat, Rider.last_lng).where(
                 and_(
                     Rider.is_online.is_(True),
                     Rider.last_seen_at >= offline_cutoff,
@@ -173,23 +225,40 @@ async def dispatch_order_once(
                 )
             )
         )
-        fallback_candidates: list[tuple[float, Rider]] = []
-        for rider in db_riders_res.scalars().all():
-            if rider.id in excluded_rider_ids:
+        fallback_candidates: list[tuple[float, str]] = []
+        for cand_id, cand_lat, cand_lng in db_riders_res.all():
+            if cand_id in excluded_rider_ids:
                 continue
-            if rider.last_lat is None or rider.last_lng is None:
+            if cand_lat is None or cand_lng is None:
                 continue
-            dist = haversine_km(order.restaurant_lat, order.restaurant_lng, rider.last_lat, rider.last_lng)
+            dist = haversine_km(order.restaurant_lat, order.restaurant_lng, cand_lat, cand_lng)
             if dist <= settings.dispatch_search_radius_km:
-                fallback_candidates.append((dist, rider))
+                fallback_candidates.append((dist, cand_id))
         fallback_candidates.sort(key=lambda pair: pair[0])
-        if fallback_candidates:
-            chosen_distance_km, chosen_rider = fallback_candidates[0]
+
+        for dist, cand_id in fallback_candidates:
+            # Lock the rider row before checking reserved load and creating the offer.
+            rider_res = await db.execute(select(Rider).where(Rider.id == cand_id).with_for_update())
+            rider = rider_res.scalar_one_or_none()
+            if rider is None:
+                continue
+            rider_last_seen = ensure_utc(rider.last_seen_at)
+            if not rider.is_online or rider_last_seen is None or rider_last_seen < offline_cutoff:
+                rider.is_online = False
+                continue
+            if not await _rider_has_reserved_capacity(db, rider, now):
+                continue
+            chosen_distance_km = dist
+            chosen_rider = rider
+            break
 
     order.dispatch_attempts += 1
     order.updated_at = now
 
     if chosen_rider is None:
+        order.dispatch_retry_count = (order.dispatch_retry_count or 0) + 1
+        cooldown_seconds = _compute_retry_cooldown_seconds(order.dispatch_retry_count)
+        order.next_dispatch_retry_at = now + timedelta(seconds=cooldown_seconds)
         order.last_dispatch_error = "No eligible online riders within search radius"
         await db.commit()
         return None
@@ -203,6 +272,8 @@ async def dispatch_order_once(
         expires_at=expires_at,
     )
     order.last_dispatch_error = None
+    order.dispatch_retry_count = 0
+    order.next_dispatch_retry_at = None
     db.add(offer)
     await db.flush()
     db.add(
@@ -548,6 +619,12 @@ async def decline_offer(
 
     offer.status = OfferStatus.DECLINED.value
     offer.responded_at = now
+    await db.execute(
+        update(Order)
+        .where(Order.id == offer.order_id, Order.assigned_rider_id.is_(None))
+        .values(next_dispatch_retry_at=None, dispatch_retry_count=0)
+        .execution_options(synchronize_session=False)
+    )
     db.add(
         OrderEvent(
             order_id=offer.order_id,
@@ -591,6 +668,14 @@ async def sweep_expired_offers(db: AsyncSession, redis: Redis) -> int:
         )
         order_ids_to_redispatch.add(offer.order_id)
 
+    for order_id in order_ids_to_redispatch:
+        await db.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.assigned_rider_id.is_(None))
+            .values(next_dispatch_retry_at=None, dispatch_retry_count=0)
+            .execution_options(synchronize_session=False)
+        )
+
     await db.commit()
 
     for order_id in order_ids_to_redispatch:
@@ -624,26 +709,63 @@ async def sweep_offline_riders(db: AsyncSession, redis: Redis) -> int:
 
 
 async def retry_unassigned_ready_orders(db: AsyncSession, redis: Redis) -> int:
-    """Safety net: re-enqueue READY unassigned orders that currently have no active PENDING offer."""
+    """Safety net: re-enqueue READY unassigned orders whose retry cooldown has elapsed.
+
+    Uses persistent ``orders.next_dispatch_retry_at`` so retries survive worker restarts
+    and never flood Redis Streams when no riders are eligible.
+    """
+    settings = get_settings()
     now = utcnow()
+    lease_until = now + timedelta(seconds=max(1, settings.dispatch_retry_base_seconds))
+
     orders_res = await db.execute(
         select(Order).where(
             Order.status == OrderStatus.READY.value,
             Order.assigned_rider_id.is_(None),
+            or_(
+                Order.next_dispatch_retry_at.is_(None),
+                Order.next_dispatch_retry_at <= now,
+            ),
         )
     )
-    enqueued = 0
-    for order in orders_res.scalars().all():
+    candidates = orders_res.scalars().all()
+    if not candidates:
+        return 0
+
+    to_enqueue: list[str] = []
+    for order in candidates:
         pending_res = await db.execute(
-            select(DispatchOffer).where(
+            select(DispatchOffer.id).where(
                 DispatchOffer.order_id == order.id,
                 DispatchOffer.status == OfferStatus.PENDING.value,
+                DispatchOffer.expires_at > now,
             )
         )
-        has_active = any(
-            (ensure_utc(o.expires_at) or now) > now for o in pending_res.scalars().all()
+        if pending_res.first() is not None:
+            continue
+
+        # Claim a short retry lease before enqueuing so repeated sweeper ticks or
+        # concurrent workers do not push duplicate stream entries for the same order.
+        claim = await db.execute(
+            update(Order)
+            .where(
+                Order.id == order.id,
+                Order.status == OrderStatus.READY.value,
+                Order.assigned_rider_id.is_(None),
+                or_(
+                    Order.next_dispatch_retry_at.is_(None),
+                    Order.next_dispatch_retry_at <= now,
+                ),
+            )
+            .values(next_dispatch_retry_at=lease_until, updated_at=now)
+            .execution_options(synchronize_session=False)
         )
-        if not has_active:
-            await enqueue_dispatch_order(redis, order.id, reason="RETRY")
-            enqueued += 1
-    return enqueued
+        if claim.rowcount == 1:
+            to_enqueue.append(order.id)
+
+    if to_enqueue:
+        await db.commit()
+        for order_id in to_enqueue:
+            await enqueue_dispatch_order(redis, order_id, reason="RETRY")
+
+    return len(to_enqueue)

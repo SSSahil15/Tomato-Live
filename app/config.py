@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     dispatch_search_radius_km: float = 5.0
     dispatch_max_candidates: int = 20
     dispatch_offer_ttl_seconds: int = 30
+    dispatch_retry_base_seconds: int = 10
+    dispatch_retry_max_seconds: int = 120
     rider_offline_after_seconds: int = 60
     worker_sweep_interval_seconds: float = 1.0
     rider_default_capacity: int = 2

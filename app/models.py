@@ -105,6 +105,8 @@ class Order(Base):
     restaurant_lng: Mapped[float] = mapped_column(Float, nullable=False)
 
     dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    dispatch_retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_dispatch_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     last_dispatch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 

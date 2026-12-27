@@ -66,11 +66,16 @@ async def record_rider_location(
     await pipe.execute()
 
     # 2. Persist latest snapshot in PostgreSQL for durability & offline sweeps
+    was_offline = not rider.is_online
     rider.last_lat = payload.lat
     rider.last_lng = payload.lng
     rider.last_seen_at = now
     rider.is_online = True
     rider.updated_at = now
+    if was_offline:
+        from app.services.dispatch import reset_waiting_orders_retry_cooldown
+
+        await reset_waiting_orders_retry_cooldown(db)
     await db.commit()
 
     # 3. Notify live tracking SSE subscribers for all active orders assigned to this rider

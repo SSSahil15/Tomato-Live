@@ -36,6 +36,18 @@ def sign_webhook(raw_body: bytes, secret: str = "whsec_aiopen_r2_test", timestam
 @pytest_asyncio.fixture()
 async def db_engine(tmp_path):
     get_settings.cache_clear()
+    test_db_url = os.getenv("TEST_DATABASE_URL")
+    if test_db_url:
+        engine = create_async_engine(test_db_url, pool_pre_ping=True, future=True)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        yield engine
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
+        return
+
     db_file = tmp_path / "tomato_test.db"
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{db_file}",
@@ -65,6 +77,19 @@ async def db_session(session_factory):
 
 @pytest_asyncio.fixture()
 async def fake_redis():
+    test_redis_url = os.getenv("TEST_REDIS_URL")
+    if test_redis_url:
+        from redis.asyncio import Redis
+
+        client = Redis.from_url(test_redis_url, decode_responses=True)
+        await client.flushdb()
+        set_redis_client(client)
+        yield client
+        await client.flushdb()
+        set_redis_client(None)
+        await client.aclose()
+        return
+
     client = fakeredis.aioredis.FakeRedis(decode_responses=True)
     set_redis_client(client)
     yield client

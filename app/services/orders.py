@@ -266,6 +266,8 @@ async def update_order_status(
         order.accepted_at = now
     elif to_status == OrderStatus.READY.value:
         order.ready_at = now
+        order.next_dispatch_retry_at = None
+        order.dispatch_retry_count = 0
     elif to_status == OrderStatus.PICKED_UP.value:
         order.picked_up_at = now
     elif to_status == OrderStatus.DELIVERED.value:
@@ -276,6 +278,9 @@ async def update_order_status(
             if rider and rider.active_load > 0:
                 rider.active_load -= 1
                 rider.updated_at = now
+                from app.services.dispatch import reset_waiting_orders_retry_cooldown
+
+                await reset_waiting_orders_retry_cooldown(db)
     elif to_status == OrderStatus.CANCELLED.value:
         order.cancelled_at = now
         # Expire any pending dispatch offers
@@ -295,6 +300,9 @@ async def update_order_status(
             if rider and rider.active_load > 0:
                 rider.active_load -= 1
                 rider.updated_at = now
+                from app.services.dispatch import reset_waiting_orders_retry_cooldown
+
+                await reset_waiting_orders_retry_cooldown(db)
 
     db.add(
         OrderEvent(

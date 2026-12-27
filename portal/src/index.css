@@ -1,0 +1,102 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 98%;          /* #FAFAFA */
+    --surface: 0 0% 100%;            /* #FFFFFF */
+    --surface-muted: 0 0% 95.5%;     /* #F4F4F4 */
+    --foreground: 0 0% 9%;           /* #171717 */
+    --muted-foreground: 0 0% 35%;    /* #595959 — >= 6.7:1 on white */
+    --border: 0 0% 89.8%;            /* #E5E5E5 */
+
+    /* Tomato Red brand accent (WCAG AA compliant on white & with white text) */
+    --primary: 5 72% 45%;            /* #C62E20 */
+    --primary-foreground: 0 0% 100%; /* #FFFFFF */
+    --primary-subtle: 5 80% 96%;     /* #FDF1F0 */
+
+    /* Herb Green healthy/live state */
+    --healthy: 151 63% 25%;          /* #186A42 */
+    --healthy-subtle: 148 45% 94%;   /* #EAF6F0 */
+
+    /* Amber warning/stale state */
+    --warning: 26 91% 31%;           /* #9A4707 */
+    --warning-subtle: 40 90% 94%;    /* #FDF3E3 */
+
+    --ring: 5 72% 45%;
+    color-scheme: light;
+  }
+
+  .dark {
+    --background: 220 18% 7%;        /* #0F1115 */
+    --surface: 222 18% 11%;          /* #161920 */
+    --surface-muted: 222 16% 15%;    /* #20242D */
+    --foreground: 0 0% 96%;          /* #F5F5F5 */
+    --muted-foreground: 240 5% 65%;  /* #A1A1AA — >= 7:1 on surface */
+    --border: 222 14% 19%;           /* #292D36 */
+
+    /* Brighter Tomato accent tuned for dark surfaces */
+    --primary: 5 84% 62%;            /* #F05A4B */
+    --primary-foreground: 220 18% 7%;/* #0F1115 */
+    --primary-subtle: 5 45% 15%;
+
+    /* Herb Green on dark */
+    --healthy: 142 69% 58%;          /* #4ADE80 */
+    --healthy-subtle: 148 40% 14%;
+
+    /* Amber on dark */
+    --warning: 43 96% 56%;           /* #FBBF24 */
+    --warning-subtle: 36 45% 14%;
+
+    --ring: 5 84% 62%;
+    color-scheme: dark;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    margin: 0;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0.5rem;
+  z-index: 100;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.375rem;
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 0.75rem;
+}

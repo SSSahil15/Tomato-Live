@@ -169,7 +169,9 @@ Implemented in [app/services/payments.py](./app/services/payments.py) and [app/r
 .
 ├── .dockerignore
 ├── .env.example
-├── .github/workflows/ci.yml
+├── .github/workflows/
+│   ├── ci.yml
+│   └── portal-ci.yml
 ├── .gitignore
 ├── Dockerfile
 ├── README.md
@@ -214,6 +216,12 @@ Implemented in [app/services/payments.py](./app/services/payments.py) and [app/r
 │       ├── surge.py
 │       └── tracking.py
 ├── docker-compose.yml
+├── portal/                         # Optional React + TypeScript + Vite Developer Portal
+│   ├── Dockerfile
+│   ├── nginx.conf
+│   ├── package.json
+│   ├── README.md
+│   └── src/
 ├── pyproject.toml
 ├── requirements-dev.txt
 ├── requirements.txt
@@ -332,7 +340,7 @@ All variables are defined in [.env.example](./.env.example) and loaded by [app/c
 | `BATCH_CANDIDATE_LIMIT` | No | `15` | Max candidate partner orders evaluated |
 | `LLM_PROVIDER` | No | `deterministic` | Optional; deterministic tool-calling is default |
 
-Additionally, [docker-compose.yml](./docker-compose.yml) reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `FORWARDED_ALLOW_IPS` (defaults to `127.0.0.1`).
+Additionally, [docker-compose.yml](./docker-compose.yml) reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `FORWARDED_ALLOW_IPS` (defaults to `127.0.0.1`), and `PORTAL_PORT` (defaults to `8080` when using `--profile portal`).
 
 ---
 
@@ -394,9 +402,40 @@ DATABASE_URL="postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_migration
 DATABASE_URL="postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_migrations" alembic current
 ```
 
-GitHub Actions ([.github/workflows/ci.yml](./.github/workflows/ci.yml)) runs three jobs: SQLite + `fakeredis` tests, PostgreSQL 16 + Redis 7 integration tests, and fresh database migration verification.
+GitHub Actions runs two workflows:
+- [.github/workflows/ci.yml](./.github/workflows/ci.yml) — SQLite + `fakeredis` tests, PostgreSQL 16 + Redis 7 integration tests, and fresh database migration verification.
+- [.github/workflows/portal-ci.yml](./.github/workflows/portal-ci.yml) — Path-filtered portal CI running `npm ci`, `npm run typecheck`, `npm run build`, `npm audit --audit-level=high`, and `docker build ./portal`.
 
 > **Note:** `ruff`, `mypy`, and `pip-audit` are not currently configured in this repository or installed in CI.
+
+---
+
+## Developer Portal (Optional Bonus)
+
+The repository includes an optional React 18 + TypeScript + Vite Developer Portal inside [portal/](./portal/) (see [portal/README.md](./portal/README.md)). It never replaces FastAPI's built-in `/docs`, `/redoc`, or `/openapi.json` endpoints, and the backend operates independently without it.
+
+**Features:**
+- **Overview (`/`):** Separate live `/health` and `/ready` dependency cards (auto-refresh every `30s`, paused when hidden, manual refresh).
+- **API Reference (`/reference`):** Lazy-loaded **Scalar** OpenAPI reference backed by live `/openapi.json` (light/dark theme synced; cloud Ask AI and localhost Developer Tools disabled).
+- **Playground (`/playground`):** Dynamic OpenAPI endpoint explorer, request builder, response inspector, and redacted cURL export (auto-attaches in-memory Bearer token).
+- **Live Tracking (`/tracking`):** Authenticated `fetch()` SSE stream viewer (`Authorization: Bearer` header, never `?token=`) with multiline parsing, keepalive tracking, bounded backoff, and auto-abort on logout.
+- **Support AI (`/support`):** Stateless inspector for `POST /api/support/ask` displaying grounded answers, delay classification, and all 5 backend tool calls (`get_order_details`, `get_order_timeline`, `get_dispatch_attempts`, `get_latest_rider_location`, `classify_delay_reason`).
+- **Live Operations (`/ops`):** Admin-only dashboard backed by a single shared polling hook (`useOpsDashboard`) covering `/api/support/ops/metrics`, `/surge`, and `/delays`.
+- **Architecture & Guides (`/guides`):** Integration docs covering setup, auth, state machine, dispatch, SSE, webhooks, and errors.
+
+> **Security:** Access tokens (JWTs) are stored strictly in React memory (never in `localStorage`, `sessionStorage`, cookies, or URL query parameters). Refreshing the browser clears the session.
+
+**Run locally with Vite dev server (Node 22 LTS):**
+
+```bash
+cd portal
+npm ci
+# Optional: override proxy target (default: http://localhost:8000)
+# VITE_API_PROXY_TARGET=http://localhost:8000 npm run dev
+npm run dev
+```
+
+Portal runs at `http://localhost:5173` and proxies `/api`, `/health`, `/ready`, `/openapi.json`, `/docs`, and `/redoc` to `VITE_API_PROXY_TARGET`.
 
 ---
 
@@ -405,7 +444,16 @@ GitHub Actions ([.github/workflows/ci.yml](./.github/workflows/ci.yml)) runs thr
 ```bash
 cp .env.example .env
 # Edit .env with strong production secrets and ENV=production before deploying
+
+# Backend only (default; postgres, redis, migrate, api, worker)
 docker compose up --build -d
+
+# Full stack (backend + optional Developer Portal on ${PORTAL_PORT:-8080})
+docker compose --profile portal up --build -d
+
+# Stop only the portal without affecting backend services or volumes
+docker compose --profile portal stop portal
+
 docker compose ps
 ```
 
@@ -416,6 +464,7 @@ Services defined in [docker-compose.yml](./docker-compose.yml):
 - `migrate`: Runs `alembic upgrade head` once before API and worker start
 - `api`: Runs Uvicorn as non-root `appuser` with `/ready` healthcheck respecting `PORT`
 - `worker`: Runs `python -m app.worker` as non-root `appuser` with outbox and concurrency settings
+- `portal` *(optional, `profiles: ["portal"]`)*: Multi-stage pinned Node 22 LTS + unprivileged Nginx (`uid=101`, port `8080`) serving the SPA and reverse-proxying `/api/*`, `/api/orders/*/track` (unbuffered SSE), `/health`, `/ready`, `/openapi.json`, `/docs`, and `/redoc` same-origin to `http://api:8000`. Container liveness is at `/portal-health`.
 
 ---
 

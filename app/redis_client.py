@@ -11,13 +11,27 @@ RIDER_LAST_SEEN_PREFIX = "riders:last_seen:"
 RIDER_META_PREFIX = "riders:meta:"
 ORDER_CHANNEL_PREFIX = "orders:track:"
 
+WORKER_HEARTBEAT_PREFIX = "workers:heartbeat:"
+
 _redis_client: Redis | None = None
+
+
+def _build_redis_client(url: str) -> Redis:
+    settings = get_settings()
+    return Redis.from_url(
+        url,
+        decode_responses=True,
+        socket_timeout=settings.redis_socket_timeout_seconds,
+        socket_connect_timeout=settings.redis_connect_timeout_seconds,
+        health_check_interval=settings.redis_health_check_interval_seconds,
+        retry_on_timeout=True,
+    )
 
 
 async def init_redis(url: str | None = None) -> Redis:
     global _redis_client
     redis_url = url or get_settings().redis_url
-    _redis_client = Redis.from_url(redis_url, decode_responses=True)
+    _redis_client = _build_redis_client(redis_url)
     return _redis_client
 
 
@@ -29,7 +43,7 @@ def set_redis_client(client: Redis | None) -> None:
 def get_redis() -> Redis:
     global _redis_client
     if _redis_client is None:
-        _redis_client = Redis.from_url(get_settings().redis_url, decode_responses=True)
+        _redis_client = _build_redis_client(get_settings().redis_url)
     return _redis_client
 
 
@@ -50,6 +64,10 @@ def rider_meta_key(rider_id: str) -> str:
 
 def order_track_channel(order_id: str) -> str:
     return f"{ORDER_CHANNEL_PREFIX}{order_id}"
+
+
+def worker_heartbeat_key(consumer_name: str) -> str:
+    return f"{WORKER_HEARTBEAT_PREFIX}{consumer_name}"
 
 
 async def enqueue_dispatch_order(redis: Redis, order_id: str, reason: str = "READY") -> str:

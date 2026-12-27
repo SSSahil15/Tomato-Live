@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
       POSTGRES_DB: ${POSTGRES_DB:-tomato}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -14,11 +14,12 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
@@ -27,13 +28,13 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
 
   migrate:
     build: .
     command: ["alembic", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
-      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
     depends_on:
       postgres:
         condition: service_healthy
@@ -41,18 +42,21 @@ services:
 
   api:
     build: .
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1}"]
     environment:
       APP_NAME: Tomato Live
-      ENV: production
-      EVAL_MODE: ${EVAL_MODE:-true}
+      ENV: ${ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      EVAL_MODE: ${EVAL_MODE:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:8000}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
-      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production-super-secret-key-min-32-chars}
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
       DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
       DISPATCH_OFFER_TTL_SECONDS: ${DISPATCH_OFFER_TTL_SECONDS:-30}
+      DISPATCH_RETRY_BASE_SECONDS: ${DISPATCH_RETRY_BASE_SECONDS:-10}
+      DISPATCH_RETRY_MAX_SECONDS: ${DISPATCH_RETRY_MAX_SECONDS:-120}
       RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
       RIDER_ASSUMED_SPEED_KMH: ${RIDER_ASSUMED_SPEED_KMH:-25.0}
     ports:
@@ -65,29 +69,32 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')\""]
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
 
   worker:
     build: .
     command: ["python", "-m", "app.worker"]
     environment:
       APP_NAME: Tomato Live
-      ENV: production
+      ENV: ${ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
-      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
       REDIS_URL: redis://redis:6379/0
       DISPATCH_STREAM: dispatch:orders
       DISPATCH_GROUP: dispatch-workers
-      DISPATCH_CONSUMER: worker-1
+      DISPATCH_CONSUMER: ${DISPATCH_CONSUMER:-}
       DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
       DISPATCH_OFFER_TTL_SECONDS: ${DISPATCH_OFFER_TTL_SECONDS:-30}
       DISPATCH_RETRY_BASE_SECONDS: ${DISPATCH_RETRY_BASE_SECONDS:-10}
       DISPATCH_RETRY_MAX_SECONDS: ${DISPATCH_RETRY_MAX_SECONDS:-120}
       RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
       WORKER_SWEEP_INTERVAL_SECONDS: ${WORKER_SWEEP_INTERVAL_SECONDS:-1.0}
+      WORKER_CLAIM_IDLE_MS: ${WORKER_CLAIM_IDLE_MS:-30000}
+      WORKER_HEARTBEAT_TTL_SECONDS: ${WORKER_HEARTBEAT_TTL_SECONDS:-30}
     depends_on:
       postgres:
         condition: service_healthy

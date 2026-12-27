@@ -1,6 +1,16 @@
 from functools import lru_cache
+import os
+import socket
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PLACEHOLDER_JWT_SECRETS = frozenset({
+    "change-me-in-production-super-secret-key-min-32-chars",
+    "change-me",
+    "secret",
+    "jwt-secret",
+    "dev-secret",
+})
 
 
 class Settings(BaseSettings):
@@ -15,6 +25,10 @@ class Settings(BaseSettings):
     env: str = "development"
     debug: bool = False
     eval_mode: bool = False
+    log_level: str = "INFO"
+
+    # CORS (comma-separated origins; never use "*" with credentials)
+    allowed_origins: str = "http://localhost:3000,http://localhost:8000"
 
     # PostgreSQL
     database_url: str = "postgresql+asyncpg://tomato:tomato@localhost:5432/tomato"
@@ -22,6 +36,9 @@ class Settings(BaseSettings):
 
     # Redis
     redis_url: str = "redis://localhost:6379/0"
+    redis_socket_timeout_seconds: float = 5.0
+    redis_connect_timeout_seconds: float = 5.0
+    redis_health_check_interval_seconds: int = 30
 
     # JWT
     jwt_secret: str = "change-me-in-production-super-secret-key-min-32-chars"
@@ -35,7 +52,7 @@ class Settings(BaseSettings):
     # Dispatch & location settings
     dispatch_stream: str = "dispatch:orders"
     dispatch_group: str = "dispatch-workers"
-    dispatch_consumer: str = "worker-1"
+    dispatch_consumer: str | None = None
     dispatch_search_radius_km: float = 5.0
     dispatch_max_candidates: int = 20
     dispatch_offer_ttl_seconds: int = 30
@@ -43,6 +60,8 @@ class Settings(BaseSettings):
     dispatch_retry_max_seconds: int = 120
     rider_offline_after_seconds: int = 60
     worker_sweep_interval_seconds: float = 1.0
+    worker_claim_idle_ms: int = 30_000
+    worker_heartbeat_ttl_seconds: int = 30
     rider_default_capacity: int = 2
     rider_assumed_speed_kmh: float = 25.0
     prep_buffer_minutes: int = 5
@@ -56,6 +75,29 @@ class Settings(BaseSettings):
 
     # Optional external LLM
     llm_provider: str = "deterministic"
+
+    @property
+    def allowed_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
+
+    def resolve_dispatch_consumer(self) -> str:
+        if self.dispatch_consumer and self.dispatch_consumer.strip():
+            return self.dispatch_consumer.strip()
+        return f"worker-{socket.gethostname()}-{os.getpid()}"
+
+
+def validate_production_security(settings: Settings) -> None:
+    """Fail fast in production if JWT_SECRET is missing, weak, or a known placeholder."""
+    if settings.env.strip().lower() != "production":
+        return
+
+    secret = (settings.jwt_secret or "").strip()
+    if not secret:
+        raise ValueError("JWT_SECRET must be set when ENV=production")
+    if secret in PLACEHOLDER_JWT_SECRETS or secret.lower().startswith("change-me"):
+        raise ValueError("JWT_SECRET must not use a placeholder value when ENV=production")
+    if len(secret) < 32:
+        raise ValueError("JWT_SECRET must be at least 32 characters long when ENV=production")
 
 
 @lru_cache(maxsize=1)

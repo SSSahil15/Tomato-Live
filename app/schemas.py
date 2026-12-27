@@ -1,0 +1,233 @@
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class LatLng(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lng: float = Field(..., ge=-180.0, le=180.0)
+
+
+# --- Auth ---
+
+class RegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=6, max_length=128)
+    name: str = Field(..., min_length=1, max_length=255)
+    role: Literal["customer", "restaurant", "rider", "admin"] = "customer"
+    # Optional fields for restaurant/rider onboarding
+    restaurant_name: str | None = Field(default=None, max_length=255)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    rider_capacity: int = Field(default=2, ge=1, le=20)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, v: str) -> str:
+        v = v.strip().lower()
+        if "@" not in v:
+            raise ValueError("Invalid email address")
+        return v
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: str
+    role: str
+    rider_id: str | None = None
+    restaurant_id: str | None = None
+
+
+class MeResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str
+    rider_id: str | None = None
+    restaurant_id: str | None = None
+
+
+# --- Orders ---
+
+class OrderItemInput(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    quantity: int = Field(..., ge=1, le=100)
+    unit_price: float = Field(..., ge=0.0)
+
+
+class CreateOrderRequest(BaseModel):
+    restaurant_id: str = Field(..., min_length=1, max_length=64)
+    items: list[OrderItemInput] = Field(..., min_length=1)
+    delivery_lat: float = Field(..., ge=-90.0, le=90.0)
+    delivery_lng: float = Field(..., ge=-180.0, le=180.0)
+    delivery_address: str | None = Field(default=None, max_length=500)
+    currency: str = Field(default="INR", min_length=3, max_length=8)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class OrderStatusUpdateRequest(BaseModel):
+    status: Literal["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RiderLocationSnapshot(BaseModel):
+    rider_id: str
+    lat: float
+    lng: float
+    last_seen_at: str | None = None
+
+
+class OrderResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    customer_id: str
+    restaurant_id: str
+    assigned_rider_id: str | None = None
+    status: str
+    payment_status: str
+    total: float
+    currency: str
+    items: list[dict[str, Any]]
+    delivery_address: str | None = None
+    delivery_lat: float
+    delivery_lng: float
+    restaurant_lat: float
+    restaurant_lng: float
+    eta_seconds: int | None = None
+    rider_location: RiderLocationSnapshot | None = None
+    dispatch_attempts: int = 0
+    created_at: datetime
+    updated_at: datetime
+    paid_at: datetime | None = None
+    accepted_at: datetime | None = None
+    ready_at: datetime | None = None
+    assigned_at: datetime | None = None
+    picked_up_at: datetime | None = None
+    delivered_at: datetime | None = None
+    cancelled_at: datetime | None = None
+
+
+# --- Riders & Offers ---
+
+class RiderLocationUpdateRequest(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lng: float = Field(..., ge=-180.0, le=180.0)
+    heading: float | None = Field(default=None, ge=0.0, le=360.0)
+    speed_mps: float | None = Field(default=None, ge=0.0, le=100.0)
+
+
+class RiderLocationUpdateResponse(BaseModel):
+    rider_id: str
+    lat: float
+    lng: float
+    is_online: bool
+    last_seen_at: str
+    active_orders_notified: int
+
+
+class OfferItem(BaseModel):
+    offer_id: str
+    order_id: str
+    status: str
+    distance_km: float | None = None
+    expires_at: datetime
+
+
+class RiderOffersResponse(BaseModel):
+    offers: list[OfferItem]
+
+
+class AcceptOfferResponse(BaseModel):
+    offer_id: str
+    order_id: str
+    rider_id: str
+    status: str
+    rider_active_load: int
+    rider_capacity: int
+
+
+# --- Payments ---
+
+class PaymentWebhookData(BaseModel):
+    order_id: str
+    amount: float | None = None
+
+
+class PaymentWebhookPayload(BaseModel):
+    id: str = Field(..., min_length=1, max_length=255)
+    type: str = Field(..., min_length=1, max_length=64)
+    data: PaymentWebhookData
+
+
+class PaymentWebhookResponse(BaseModel):
+    status: str
+    event_id: str
+    order_id: str
+    payment_status: str
+    duplicate: bool = False
+
+
+# --- Support AI ---
+
+class SupportAskRequest(BaseModel):
+    order_id: str = Field(..., min_length=1, max_length=64)
+    question: str = Field(..., min_length=1, max_length=1000)
+
+
+class SupportToolCall(BaseModel):
+    tool: str
+    arguments: dict[str, Any]
+    result: dict[str, Any]
+
+
+class DelayClassification(BaseModel):
+    is_delayed: bool
+    primary_reason: str
+    reasons: list[str]
+    severity: Literal["none", "low", "medium", "high"]
+    elapsed_seconds: int
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class SupportAskResponse(BaseModel):
+    order_id: str
+    question: str
+    answer: str
+    grounded: bool = True
+    delay_classification: DelayClassification
+    tool_calls: list[SupportToolCall]
+
+
+# --- Eval Hooks ---
+
+class EvalActorsRequest(BaseModel):
+    riders: int = Field(default=0, ge=0, le=500)
+    restaurants: int = Field(default=0, ge=0, le=100)
+    customers: int = Field(default=0, ge=0, le=500)
+    near: LatLng
+    rider_capacity: int = Field(default=2, ge=1, le=20)
+
+
+class EvalRiderOut(BaseModel):
+    id: str
+    token: str
+    capacity: int
+
+
+class EvalActorOut(BaseModel):
+    id: str
+    token: str
+
+
+class EvalActorsResponse(BaseModel):
+    riders: list[EvalRiderOut]
+    restaurants: list[EvalActorOut]
+    customers: list[EvalActorOut]

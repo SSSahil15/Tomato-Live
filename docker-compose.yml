@@ -1,0 +1,100 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tomato}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
+      POSTGRES_DB: ${POSTGRES_DB:-tomato}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tomato} -d ${POSTGRES_DB:-tomato}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      APP_NAME: Tomato Live
+      ENV: production
+      EVAL_MODE: ${EVAL_MODE:-true}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-super-secret-key-min-32-chars}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+      DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
+      DISPATCH_OFFER_TTL_SECONDS: ${DISPATCH_OFFER_TTL_SECONDS:-30}
+      RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      RIDER_ASSUMED_SPEED_KMH: ${RIDER_ASSUMED_SPEED_KMH:-25.0}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      APP_NAME: Tomato Live
+      ENV: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato}
+      REDIS_URL: redis://redis:6379/0
+      DISPATCH_STREAM: dispatch:orders
+      DISPATCH_GROUP: dispatch-workers
+      DISPATCH_CONSUMER: worker-1
+      DISPATCH_SEARCH_RADIUS_KM: ${DISPATCH_SEARCH_RADIUS_KM:-5.0}
+      DISPATCH_OFFER_TTL_SECONDS: ${DISPATCH_OFFER_TTL_SECONDS:-30}
+      RIDER_OFFLINE_AFTER_SECONDS: ${RIDER_OFFLINE_AFTER_SECONDS:-60}
+      WORKER_SWEEP_INTERVAL_SECONDS: ${WORKER_SWEEP_INTERVAL_SECONDS:-1.0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:

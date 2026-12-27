@@ -1,0 +1,132 @@
+"""Standalone async dispatch worker for Tomato Live.
+
+Responsibilities:
+1. Consume READY/retry order events from Redis Streams (consumer group).
+2. Find nearest online, eligible riders via Redis GEO (excluding riders silent > 60s).
+3. Create DispatchOffers with 30-second expiry.
+4. Periodically sweep expired offers (re-enqueueing to next rider) and offline riders.
+"""
+import asyncio
+import logging
+import signal
+
+from app.config import get_settings
+from app.db import close_engine, get_session_factory, init_engine
+from app.redis_client import close_redis, ensure_stream_group, get_redis, init_redis
+from app.services.dispatch import (
+    dispatch_order_once,
+    retry_unassigned_ready_orders,
+    sweep_expired_offers,
+    sweep_offline_riders,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("tomato.worker")
+
+
+async def run_stream_consumer(stop_event: asyncio.Event) -> None:
+    settings = get_settings()
+    redis = get_redis()
+    session_factory = get_session_factory()
+
+    await ensure_stream_group(redis, settings.dispatch_stream, settings.dispatch_group)
+    logger.info(
+        "Dispatch stream consumer started: stream=%s group=%s consumer=%s",
+        settings.dispatch_stream,
+        settings.dispatch_group,
+        settings.dispatch_consumer,
+    )
+
+    while not stop_event.is_set():
+        try:
+            entries = await redis.xreadgroup(
+                groupname=settings.dispatch_group,
+                consumername=settings.dispatch_consumer,
+                streams={settings.dispatch_stream: ">"},
+                count=20,
+                block=1000,
+            )
+        except Exception as exc:
+            logger.exception("Error reading dispatch stream: %s", exc)
+            await asyncio.sleep(1.0)
+            continue
+
+        if not entries:
+            continue
+
+        for stream_name, messages in entries:
+            for msg_id, fields in messages:
+                order_id = fields.get("order_id")
+                try:
+                    if order_id:
+                        async with session_factory() as db:
+                            offer = await dispatch_order_once(db, redis, order_id)
+                            if offer:
+                                logger.info("Offered order=%s to rider=%s offer=%s", order_id, offer.rider_id, offer.id)
+                    await redis.xack(stream_name, settings.dispatch_group, msg_id)
+                except Exception as exc:
+                    logger.exception("Failed dispatching order=%s msg=%s: %s", order_id, msg_id, exc)
+
+
+async def run_sweeper(stop_event: asyncio.Event) -> None:
+    settings = get_settings()
+    redis = get_redis()
+    session_factory = get_session_factory()
+    tick = 0
+
+    logger.info("Dispatch sweeper started (interval=%ss)", settings.worker_sweep_interval_seconds)
+    while not stop_event.is_set():
+        try:
+            async with session_factory() as db:
+                expired = await sweep_expired_offers(db, redis)
+                if expired:
+                    logger.info("Swept %d expired offer(s)", expired)
+
+                offline = await sweep_offline_riders(db, redis)
+                if offline:
+                    logger.info("Marked %d silent rider(s) offline", offline)
+
+                # Every 5 sweeps, retry unassigned READY orders that have no active offer
+                if tick % 5 == 0:
+                    retried = await retry_unassigned_ready_orders(db, redis)
+                    if retried:
+                        logger.info("Re-enqueued %d unassigned READY order(s)", retried)
+            tick += 1
+        except Exception as exc:
+            logger.exception("Error in dispatch sweeper: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=settings.worker_sweep_interval_seconds)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def main() -> None:
+    init_engine()
+    await init_redis()
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    logger.info("Tomato Live async dispatch worker running")
+    try:
+        await asyncio.gather(
+            run_stream_consumer(stop_event),
+            run_sweeper(stop_event),
+        )
+    finally:
+        await close_redis()
+        await close_engine()
+        logger.info("Tomato Live dispatch worker stopped")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

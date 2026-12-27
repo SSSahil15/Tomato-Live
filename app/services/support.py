@@ -1,0 +1,395 @@
+"""Deterministic tool-calling AI support and delay-reason classifier.
+
+All answers are grounded strictly in real database/Redis tool results.
+No order status, rider location, or ETA is ever fabricated.
+"""
+from datetime import datetime, timezone
+from typing import Any
+
+from redis.asyncio import Redis
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.errors import AppError
+from app.geo import compute_order_eta_seconds, haversine_km
+from app.models import DispatchOffer, Order, OrderEvent, Restaurant, Rider
+from app.schemas import DelayClassification, SupportAskResponse, SupportToolCall
+from app.security import Actor
+from app.services.auth import ensure_utc
+from app.services.orders import _ensure_order_access, get_rider_location_snapshot
+from app.state_machine import OrderStatus, PaymentStatus
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _seconds_between(start: datetime | None, end: datetime | None) -> int:
+    s = ensure_utc(start)
+    e = ensure_utc(end)
+    if s is None or e is None:
+        return 0
+    return max(0, int((e - s).total_seconds()))
+
+
+async def tool_get_order_details(db: AsyncSession, order: Order) -> dict[str, Any]:
+    return {
+        "order_id": order.id,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "total": float(order.total),
+        "currency": order.currency,
+        "assigned_rider_id": order.assigned_rider_id,
+        "dispatch_attempts": order.dispatch_attempts,
+        "last_dispatch_error": order.last_dispatch_error,
+        "created_at": order.created_at.isoformat() if order.created_at else None,
+        "paid_at": order.paid_at.isoformat() if order.paid_at else None,
+        "accepted_at": order.accepted_at.isoformat() if order.accepted_at else None,
+        "ready_at": order.ready_at.isoformat() if order.ready_at else None,
+        "assigned_at": order.assigned_at.isoformat() if order.assigned_at else None,
+        "picked_up_at": order.picked_up_at.isoformat() if order.picked_up_at else None,
+        "delivered_at": order.delivered_at.isoformat() if order.delivered_at else None,
+        "cancelled_at": order.cancelled_at.isoformat() if order.cancelled_at else None,
+    }
+
+
+async def tool_get_order_timeline(db: AsyncSession, order_id: str) -> dict[str, Any]:
+    res = await db.execute(
+        select(OrderEvent)
+        .where(OrderEvent.order_id == order_id)
+        .order_by(OrderEvent.created_at.asc())
+    )
+    events = [
+        {
+            "event_type": ev.event_type,
+            "from_status": ev.from_status,
+            "to_status": ev.to_status,
+            "actor_role": ev.actor_role,
+            "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            "details": ev.details,
+        }
+        for ev in res.scalars().all()
+    ]
+    return {"event_count": len(events), "events": events}
+
+
+async def tool_get_dispatch_attempts(db: AsyncSession, order_id: str) -> dict[str, Any]:
+    res = await db.execute(
+        select(DispatchOffer)
+        .where(DispatchOffer.order_id == order_id)
+        .order_by(DispatchOffer.created_at.asc())
+    )
+    offers = res.scalars().all()
+    status_counts: dict[str, int] = {}
+    for offer in offers:
+        status_counts[offer.status] = status_counts.get(offer.status, 0) + 1
+    return {
+        "total_offers": len(offers),
+        "status_counts": status_counts,
+        "offers": [
+            {
+                "offer_id": o.id,
+                "rider_id": o.rider_id,
+                "status": o.status,
+                "distance_km": o.distance_km,
+                "expires_at": o.expires_at.isoformat() if o.expires_at else None,
+                "responded_at": o.responded_at.isoformat() if o.responded_at else None,
+            }
+            for o in offers
+        ],
+    }
+
+
+async def tool_get_latest_rider_location(
+    db: AsyncSession,
+    redis: Redis,
+    order: Order,
+) -> dict[str, Any]:
+    settings = get_settings()
+    snap = await get_rider_location_snapshot(db, redis, order.assigned_rider_id)
+    if snap is None:
+        return {
+            "has_rider": order.assigned_rider_id is not None,
+            "rider_id": order.assigned_rider_id,
+            "location": None,
+            "distance_to_customer_km": None,
+            "eta_seconds": compute_order_eta_seconds(
+                status=order.status,
+                restaurant_coords=(order.restaurant_lat, order.restaurant_lng),
+                customer_coords=(order.delivery_lat, order.delivery_lng),
+                rider_coords=None,
+                speed_kmh=settings.rider_assumed_speed_kmh,
+                prep_buffer_minutes=settings.prep_buffer_minutes,
+            ),
+        }
+
+    dist_to_cust = haversine_km(snap.lat, snap.lng, order.delivery_lat, order.delivery_lng)
+    rider_row = await db.get(Rider, snap.rider_id)
+    last_seen_dt = ensure_utc(rider_row.last_seen_at) if rider_row else None
+    stale_seconds = _seconds_between(last_seen_dt, utcnow()) if last_seen_dt else None
+    eta = compute_order_eta_seconds(
+        status=order.status,
+        restaurant_coords=(order.restaurant_lat, order.restaurant_lng),
+        customer_coords=(order.delivery_lat, order.delivery_lng),
+        rider_coords=(snap.lat, snap.lng),
+        speed_kmh=settings.rider_assumed_speed_kmh,
+        prep_buffer_minutes=settings.prep_buffer_minutes,
+    )
+    return {
+        "has_rider": True,
+        "rider_id": snap.rider_id,
+        "location": {"lat": snap.lat, "lng": snap.lng, "last_seen_at": snap.last_seen_at},
+        "distance_to_customer_km": round(dist_to_cust, 2),
+        "seconds_since_last_ping": stale_seconds,
+        "eta_seconds": eta,
+    }
+
+
+def tool_classify_delay_reason(
+    order: Order,
+    dispatch_info: dict[str, Any],
+    location_info: dict[str, Any],
+) -> DelayClassification:
+    settings = get_settings()
+    now = utcnow()
+    reasons: list[str] = []
+    details: dict[str, Any] = {}
+
+    end_ref = order.delivered_at or order.cancelled_at or now
+    elapsed = _seconds_between(order.created_at, end_ref)
+
+    if order.status == OrderStatus.CANCELLED.value:
+        return DelayClassification(
+            is_delayed=False,
+            primary_reason="ORDER_CANCELLED",
+            reasons=["ORDER_CANCELLED"],
+            severity="none",
+            elapsed_seconds=elapsed,
+            details={"cancelled_at": order.cancelled_at.isoformat() if order.cancelled_at else None},
+        )
+
+    if order.status == OrderStatus.DELIVERED.value:
+        return DelayClassification(
+            is_delayed=False,
+            primary_reason="DELIVERED",
+            reasons=[],
+            severity="none",
+            elapsed_seconds=elapsed,
+            details={"delivered_at": order.delivered_at.isoformat() if order.delivered_at else None},
+        )
+
+    # Check payment pending
+    if order.payment_status != PaymentStatus.SUCCEEDED.value and order.status == OrderStatus.PLACED.value:
+        wait = _seconds_between(order.created_at, now)
+        reasons.append("PAYMENT_PENDING")
+        details["payment_wait_seconds"] = wait
+
+    # Check restaurant acceptance wait
+    if order.status == OrderStatus.PLACED.value and order.payment_status == PaymentStatus.SUCCEEDED.value:
+        wait = _seconds_between(order.paid_at or order.created_at, now)
+        if wait >= settings.delay_accept_threshold_seconds:
+            reasons.append("RESTAURANT_ACCEPTANCE_DELAY")
+            details["restaurant_accept_wait_seconds"] = wait
+
+    # Check restaurant preparation delay
+    if order.status == OrderStatus.ACCEPTED.value:
+        prep = _seconds_between(order.accepted_at or order.created_at, now)
+        if prep >= settings.delay_ready_threshold_seconds:
+            reasons.append("RESTAURANT_PREP_DELAY")
+            details["prep_elapsed_seconds"] = prep
+
+    # Check rider dispatch delay
+    if order.status == OrderStatus.READY.value and order.assigned_rider_id is None:
+        wait = _seconds_between(order.ready_at or order.created_at, now)
+        status_counts = dispatch_info.get("status_counts", {})
+        if status_counts.get("EXPIRED", 0) > 0:
+            reasons.append("RIDER_OFFER_TIMEOUT")
+            details["expired_offers"] = status_counts.get("EXPIRED", 0)
+        if status_counts.get("DECLINED", 0) > 0:
+            reasons.append("RIDER_DECLINED_OFFERS")
+            details["declined_offers"] = status_counts.get("DECLINED", 0)
+        if order.last_dispatch_error:
+            reasons.append("NO_AVAILABLE_RIDERS")
+            details["last_dispatch_error"] = order.last_dispatch_error
+        elif wait >= settings.delay_dispatch_threshold_seconds and not reasons:
+            reasons.append("RIDER_ASSIGNMENT_DELAY")
+        details["dispatch_wait_seconds"] = wait
+
+    # Check rider pickup/transit delay or silent rider
+    if order.assigned_rider_id is not None and order.status in (OrderStatus.READY.value, OrderStatus.PICKED_UP.value):
+        stale = location_info.get("seconds_since_last_ping")
+        if stale is not None and stale > settings.rider_offline_after_seconds:
+            reasons.append("RIDER_SIGNAL_LOST")
+            details["seconds_since_last_ping"] = stale
+        if order.status == OrderStatus.PICKED_UP.value:
+            transit = _seconds_between(order.picked_up_at or order.assigned_at, now)
+            if transit >= settings.delay_delivery_threshold_seconds:
+                reasons.append("TRANSIT_DELAY")
+                details["transit_elapsed_seconds"] = transit
+
+    if not reasons:
+        return DelayClassification(
+            is_delayed=False,
+            primary_reason="ON_TRACK",
+            reasons=[],
+            severity="none",
+            elapsed_seconds=elapsed,
+            details=details,
+        )
+
+    severity = "low"
+    if any(r in ("NO_AVAILABLE_RIDERS", "RIDER_SIGNAL_LOST", "TRANSIT_DELAY") for r in reasons):
+        severity = "high"
+    elif any(r in ("RIDER_OFFER_TIMEOUT", "RESTAURANT_PREP_DELAY", "RESTAURANT_ACCEPTANCE_DELAY") for r in reasons):
+        severity = "medium"
+
+    return DelayClassification(
+        is_delayed=True,
+        primary_reason=reasons[0],
+        reasons=reasons,
+        severity=severity,
+        elapsed_seconds=elapsed,
+        details=details,
+    )
+
+
+def _format_eta(eta_seconds: int | None) -> str:
+    if eta_seconds is None:
+        return "currently unavailable"
+    if eta_seconds <= 0:
+        return "0 minutes"
+    mins = max(1, round(eta_seconds / 60))
+    return f"approximately {mins} minute{'s' if mins != 1 else ''}"
+
+
+def _build_grounded_answer(
+    question: str,
+    order_details: dict[str, Any],
+    location_info: dict[str, Any],
+    delay: DelayClassification,
+) -> str:
+    status = order_details["status"]
+    payment_status = order_details["payment_status"]
+    eta_text = _format_eta(location_info.get("eta_seconds"))
+    q = question.lower()
+
+    reason_explanations = {
+        "PAYMENT_PENDING": f"Payment status is {payment_status}; the restaurant can accept the order only after payment succeeds.",
+        "RESTAURANT_ACCEPTANCE_DELAY": "The restaurant has not yet accepted the order after payment succeeded.",
+        "RESTAURANT_PREP_DELAY": "The order is still being prepared by the restaurant beyond the expected prep window.",
+        "RIDER_OFFER_TIMEOUT": "Previous rider dispatch offer(s) expired before acceptance, so dispatch is moving to the next eligible rider.",
+        "RIDER_DECLINED_OFFERS": "One or more offered riders declined the order, so dispatch is searching for another rider.",
+        "NO_AVAILABLE_RIDERS": "No eligible online riders with free capacity were found within the search radius.",
+        "RIDER_ASSIGNMENT_DELAY": "The order is READY and waiting for a nearby rider to accept the dispatch offer.",
+        "RIDER_SIGNAL_LOST": "The assigned rider has not sent a location update recently (silent past the 60s threshold).",
+        "TRANSIT_DELAY": "The order has been in transit longer than the expected delivery window.",
+        "ORDER_CANCELLED": "This order has been cancelled.",
+        "DELIVERED": "This order has already been delivered.",
+        "ON_TRACK": "No delay is currently detected based on recorded order timestamps.",
+    }
+
+    parts = [f"Order {order_details['order_id']} is currently in status {status} (payment: {payment_status})."]
+
+    if status == OrderStatus.PICKED_UP.value and location_info.get("location"):
+        loc = location_info["location"]
+        dist = location_info.get("distance_to_customer_km")
+        parts.append(
+            f"Rider {location_info['rider_id']} was last seen at ({loc['lat']:.5f}, {loc['lng']:.5f}), "
+            f"{dist} km from the delivery address. Estimated arrival is {eta_text}."
+        )
+    elif status == OrderStatus.READY.value:
+        if location_info.get("has_rider"):
+            parts.append(f"Rider {location_info['rider_id']} is assigned and heading to pickup. Estimated arrival is {eta_text}.")
+        else:
+            parts.append("No rider is assigned yet; the dispatch worker is assigning the nearest available rider.")
+    elif status in (OrderStatus.PLACED.value, OrderStatus.ACCEPTED.value):
+        parts.append(f"Estimated arrival is {eta_text}.")
+    elif status == OrderStatus.DELIVERED.value:
+        parts.append(f"Delivered at {order_details.get('delivered_at')}.")
+    elif status == OrderStatus.CANCELLED.value:
+        parts.append(f"Cancelled at {order_details.get('cancelled_at')}.")
+
+    # Include delay explanation if asked or if delayed
+    if any(kw in q for kw in ("late", "delay", "slow", "why", "taking", "wait")) or delay.is_delayed:
+        explanation = reason_explanations.get(delay.primary_reason, delay.primary_reason)
+        parts.append(f"Delay classification: {delay.primary_reason} (severity: {delay.severity}). {explanation}")
+
+    return " ".join(parts)
+
+
+async def answer_support_question(
+    db: AsyncSession,
+    redis: Redis,
+    actor: Actor,
+    order_id: str,
+    question: str,
+) -> SupportAskResponse:
+    order = await db.get(Order, order_id)
+    if order is None:
+        raise AppError(status_code=404, code="NOT_FOUND", message="Order not found")
+
+    await _ensure_order_access(db, order, actor)
+
+    tool_calls: list[SupportToolCall] = []
+
+    details = await tool_get_order_details(db, order)
+    tool_calls.append(SupportToolCall(tool="get_order_details", arguments={"order_id": order.id}, result=details))
+
+    timeline = await tool_get_order_timeline(db, order.id)
+    tool_calls.append(SupportToolCall(tool="get_order_timeline", arguments={"order_id": order.id}, result=timeline))
+
+    dispatch_info = await tool_get_dispatch_attempts(db, order.id)
+    tool_calls.append(SupportToolCall(tool="get_dispatch_attempts", arguments={"order_id": order.id}, result=dispatch_info))
+
+    location_info = await tool_get_latest_rider_location(db, redis, order)
+    tool_calls.append(SupportToolCall(tool="get_latest_rider_location", arguments={"order_id": order.id}, result=location_info))
+
+    delay = tool_classify_delay_reason(order, dispatch_info, location_info)
+    tool_calls.append(
+        SupportToolCall(
+            tool="classify_delay_reason",
+            arguments={"order_id": order.id},
+            result=delay.model_dump(),
+        )
+    )
+
+    answer = _build_grounded_answer(question, details, location_info, delay)
+
+    return SupportAskResponse(
+        order_id=order.id,
+        question=question,
+        answer=answer,
+        grounded=True,
+        delay_classification=delay,
+        tool_calls=tool_calls,
+    )
+
+
+async def list_delayed_orders_for_ops(
+    db: AsyncSession,
+    redis: Redis,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    res = await db.execute(
+        select(Order)
+        .where(Order.status.notin_([OrderStatus.DELIVERED.value, OrderStatus.CANCELLED.value]))
+        .order_by(Order.created_at.asc())
+        .limit(limit)
+    )
+    items: list[dict[str, Any]] = []
+    for order in res.scalars().all():
+        dispatch_info = await tool_get_dispatch_attempts(db, order.id)
+        location_info = await tool_get_latest_rider_location(db, redis, order)
+        delay = tool_classify_delay_reason(order, dispatch_info, location_info)
+        if delay.is_delayed:
+            items.append(
+                {
+                    "order_id": order.id,
+                    "status": order.status,
+                    "payment_status": order.payment_status,
+                    "assigned_rider_id": order.assigned_rider_id,
+                    "delay_classification": delay.model_dump(),
+                }
+            )
+    return items

@@ -369,7 +369,12 @@ All variables are defined in [.env.example](./.env.example) and loaded by [app/c
 | `BATCH_MAX_PICKUP_DISTANCE_KM` | No | `1.0` | Max straight-line distance between pickups |
 | `BATCH_MAX_DELIVERY_DETOUR_KM` | No | `1.5` | Max extra delivery detour allowed |
 | `BATCH_CANDIDATE_LIMIT` | No | `15` | Max candidate partner orders evaluated |
-| `LLM_PROVIDER` | No | `deterministic` | Reserved / unused; support always runs deterministic grounded tool-calling |
+| `LLM_PROVIDER` | No | `deterministic` | Set to `groq` with `LLM_API_KEY` for live Groq tool-calling AI; otherwise explicit deterministic fallback |
+| `LLM_API_KEY` | No | *(empty)* | Groq API key (server-side only; never exposed to frontend) |
+| `LLM_BASE_URL` | No | `https://api.groq.com/openai/v1` | OpenAI-compatible Chat Completions base URL |
+| `LLM_MODEL` | No | `llama-3.3-70b-versatile` | Model used for dynamic tool-calling support responses |
+| `LLM_TIMEOUT_SECONDS` | No | `20.0` | HTTP timeout for LLM provider requests |
+| `LLM_MAX_TOOL_ROUNDS` | No | `4` | Max dynamic tool-calling rounds per turn (capped at `6`) |
 
 **Production fail-fast checks (`ENV=production`):** Startup fails immediately if `EVAL_MODE=true`, `TRUSTED_PROXY_IPS` contains `*` or an invalid IP/CIDR, `DATABASE_URL` uses default/empty credentials, `REDIS_PASSWORD`/Redis URL password is missing or a placeholder, `JWT_SECRET` is weak/placeholder (`< 32` chars), or `PAYMENT_WEBHOOK_SECRET` is weak/placeholder (`< 24` chars). The worker skips JWT/webhook checks because it does not issue or verify tokens or webhooks.
 

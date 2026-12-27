@@ -145,8 +145,13 @@ class Settings(BaseSettings):
     batch_max_delivery_detour_km: float = 1.5
     batch_candidate_limit: int = 15
 
-    # Reserved / unused: support always runs deterministic grounded tool-calling
-    llm_provider: str = "deterministic"
+    # Support AI (Groq OpenAI-compatible Chat Completions + dynamic tool calling)
+    llm_provider: str = "deterministic"  # "groq" or "deterministic"
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.groq.com/openai/v1"
+    llm_model: str = "openai/gpt-oss-120b"
+    llm_timeout_seconds: float = 20.0
+    llm_max_tool_rounds: int = 4
 
     @property
     def allowed_origins_list(self) -> list[str]:

@@ -31,7 +31,14 @@ async def ask_support_endpoint(
         limit=settings.rate_limit_support_ask,
         window_seconds=settings.rate_limit_support_window_seconds,
     )
-    return await answer_support_question(db, redis, actor, payload.order_id, payload.question)
+    return await answer_support_question(
+        db,
+        redis,
+        actor,
+        payload.order_id,
+        payload.question,
+        history=[m.model_dump() for m in payload.history],
+    )
 
 
 @router.get("/ops/delays")
@@ -211,6 +218,10 @@ async def ops_metrics_endpoint(
         "expired_offers": offer_counts.get("EXPIRED", 0),
         "online_riders": online_riders,
         "stale_riders": stale_riders,
-        "support_engine": "deterministic_rules",
+        "support_engine": (
+            "groq"
+            if settings.llm_provider.strip().lower() == "groq" and bool(settings.llm_api_key.strip())
+            else "deterministic_rules"
+        ),
         "surge": surge.to_dict(),
     }

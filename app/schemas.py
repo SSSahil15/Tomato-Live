@@ -207,9 +207,15 @@ class PaymentWebhookResponse(BaseModel):
 
 # --- Support AI ---
 
+class SupportHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=1000)
+
+
 class SupportAskRequest(BaseModel):
     order_id: str = Field(..., min_length=1, max_length=64)
     question: str = Field(..., min_length=1, max_length=1000)
+    history: list[SupportHistoryMessage] = Field(default_factory=list, max_length=12)
 
 
 class SupportToolCall(BaseModel):
@@ -232,6 +238,10 @@ class SupportAskResponse(BaseModel):
     question: str
     answer: str
     grounded: bool = True
+    provider: str = "deterministic"
+    model: str | None = None
+    fallback_used: bool = False
+    fallback_reason: str | None = None
     delay_classification: DelayClassification
     tool_calls: list[SupportToolCall]
 

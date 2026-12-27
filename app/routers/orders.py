@@ -5,8 +5,10 @@ from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_db
 from app.errors import AppError
+from app.rate_limit import enforce_rate_limit
 from app.redis_client import get_redis
 from app.schemas import CreateOrderRequest, OrderResponse, OrderStatusUpdateRequest
 from app.security import Actor, get_current_actor, get_sse_actor, require_roles
@@ -31,6 +33,14 @@ async def create_order_endpoint(
             code="MISSING_IDEMPOTENCY_KEY",
             message="Idempotency-Key header is required",
         )
+    settings = get_settings()
+    await enforce_rate_limit(
+        redis=redis,
+        scope="orders_create",
+        identifier=actor.id,
+        limit=settings.rate_limit_orders_create,
+        window_seconds=settings.rate_limit_orders_window_seconds,
+    )
     order_resp, created = await create_order(db, redis, actor, payload, idempotency_key)
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
     return order_resp

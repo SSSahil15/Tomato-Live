@@ -4,7 +4,9 @@ from fastapi import APIRouter, Depends
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_db
+from app.rate_limit import enforce_rate_limit
 from app.redis_client import get_redis
 from app.schemas import (
     AcceptOfferResponse,
@@ -27,6 +29,14 @@ async def update_rider_location_endpoint(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[Redis, Depends(get_redis)],
 ) -> RiderLocationUpdateResponse:
+    settings = get_settings()
+    await enforce_rate_limit(
+        redis=redis,
+        scope="rider_location",
+        identifier=rider_id,
+        limit=settings.rate_limit_rider_location,
+        window_seconds=settings.rate_limit_rider_location_window_seconds,
+    )
     return await record_rider_location(db, redis, rider_id, payload, actor=actor, enforce_auth=True)
 
 

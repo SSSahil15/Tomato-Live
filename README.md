@@ -193,6 +193,30 @@ Inside the locked transaction, `accept_offer` checks `offer.expires_at <= now()`
 
 ---
 
+## Bonus Features
+
+### 1. Distributed Redis-Backed Rate Limiting (`app/rate_limit.py`)
+- Uses an atomic Redis Lua script (`INCR` + `PEXPIRE` + `PTTL`) across API replicas.
+- Returns `429 Too Many Requests` with the standard `error` JSON envelope plus `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+- Fails closed (`503 RATE_LIMITER_UNAVAILABLE`) if Redis is unreachable.
+- Only reads `X-Forwarded-For` when the direct peer IP is in `TRUSTED_PROXY_IPS`.
+- Protects `POST /api/auth/token`, `POST /api/orders`, `POST /api/riders/{id}/location`, `POST /api/support/ask`, and `POST /api/payments/webhook` (generous default so legitimate webhook retries succeed).
+
+### 2. Surge-Aware Assignment (`app/services/surge.py`)
+- Calculates a cached demand-to-supply snapshot (`READY` unassigned orders within `SURGE_DEMAND_WINDOW_SECONDS` vs. available online riders).
+- Activates surge mode when `ready_unassigned_orders >= SURGE_MIN_READY_ORDERS` and `demand_supply_ratio >= SURGE_RATIO_THRESHOLD`.
+- **Priority only** (never alters customer order totals or pricing): during normal demand, selects strictly the nearest eligible rider; during surge, adds a bounded utilization penalty `SURGE_DISTANCE_PENALTY_KM * (reserved_load / capacity) * (surge_multiplier - 1.0)` to spread load across nearby free riders.
+- Exposed to ops at `GET /api/support/ops/surge` (admin-only) and logged when surge activates or deactivates.
+
+### 3. Two-Order Route Batching (`app/geo.py`, `app/services/dispatch.py`)
+- Controlled by `BATCHING_ENABLED` (default `true`).
+- Evaluates **all 4 valid pickup-before-dropoff permutations** for two `READY` unassigned orders (`A_pick->B_pick->A_drop->B_drop`, `A_pick->B_pick->B_drop->A_drop`, `B_pick->A_pick->A_drop->B_drop`, `B_pick->A_pick->B_drop->A_drop`).
+- Compatible only when pickup distance `<= BATCH_MAX_PICKUP_DISTANCE_KM` and max per-order detour `<= BATCH_MAX_DELIVERY_DETOUR_KM`.
+- Atomically reserves and assigns **both** orders in a single PostgreSQL transaction (sorted order lock order → rider lock → sorted offer lock order). If either order is cancelled, expired, or assigned concurrently, the entire batch fails/rolls back with **zero partial assignments**.
+- Declining or expiring either offer in a batch releases both reserved slots and re-enqueues both orders.
+
+---
+
 ## Testing & Simulator
 
 ```bash

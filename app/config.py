@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     dispatch_consumer: str | None = None
     dispatch_search_radius_km: float = 5.0
     dispatch_max_candidates: int = 20
+    dispatch_candidate_hard_limit: int = 200
     dispatch_offer_ttl_seconds: int = 30
     dispatch_retry_base_seconds: int = 10
     dispatch_retry_max_seconds: int = 120
@@ -73,12 +74,45 @@ class Settings(BaseSettings):
     delay_dispatch_threshold_seconds: int = 120
     delay_delivery_threshold_seconds: int = 1200
 
+    # Bonus 1: Distributed Redis-backed rate limiting
+    rate_limit_enabled: bool = True
+    trusted_proxy_ips: str = "127.0.0.1"
+    rate_limit_auth_login: int = 20
+    rate_limit_auth_window_seconds: int = 60
+    rate_limit_orders_create: int = 120
+    rate_limit_orders_window_seconds: int = 60
+    rate_limit_rider_location: int = 120
+    rate_limit_rider_location_window_seconds: int = 60
+    rate_limit_support_ask: int = 30
+    rate_limit_support_window_seconds: int = 60
+    rate_limit_payment_webhook: int = 300
+    rate_limit_webhook_window_seconds: int = 60
+
+    # Bonus 2: Surge-aware assignment (priority only; never alters customer order totals)
+    surge_enabled: bool = True
+    surge_demand_window_seconds: int = 300
+    surge_min_ready_orders: int = 5
+    surge_ratio_threshold: float = 1.5
+    surge_max_multiplier: float = 3.0
+    surge_distance_penalty_km: float = 1.5
+    surge_cache_ttl_seconds: int = 5
+
+    # Bonus 3: Two-order route batching
+    batching_enabled: bool = True
+    batch_max_pickup_distance_km: float = 1.0
+    batch_max_delivery_detour_km: float = 1.5
+    batch_candidate_limit: int = 15
+
     # Optional external LLM
     llm_provider: str = "deterministic"
 
     @property
     def allowed_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
+
+    @property
+    def trusted_proxy_ips_set(self) -> set[str]:
+        return {ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()}
 
     def resolve_dispatch_consumer(self) -> str:
         if self.dispatch_consumer and self.dispatch_consumer.strip():

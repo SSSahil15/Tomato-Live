@@ -108,6 +108,9 @@ class Order(Base):
     dispatch_retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_dispatch_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     last_dispatch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    batch_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    simulation_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -162,6 +165,7 @@ class DispatchOffer(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
     rider_id: Mapped[str] = mapped_column(String(36), ForeignKey("riders.id", ondelete="CASCADE"), nullable=False, index=True)
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
     distance_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)

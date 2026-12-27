@@ -70,6 +70,7 @@ class CreateOrderRequest(BaseModel):
     delivery_address: str | None = Field(default=None, max_length=500)
     currency: str = Field(default="INR", min_length=3, max_length=8)
     notes: str | None = Field(default=None, max_length=1000)
+    simulation_run_id: str | None = Field(default=None, max_length=64)
 
 
 class OrderStatusUpdateRequest(BaseModel):
@@ -104,6 +105,9 @@ class OrderResponse(BaseModel):
     eta_seconds: int | None = None
     rider_location: RiderLocationSnapshot | None = None
     dispatch_attempts: int = 0
+    batch_id: str | None = None
+    batch_sequence: int | None = None
+    simulation_run_id: str | None = None
     created_at: datetime
     updated_at: datetime
     paid_at: datetime | None = None
@@ -137,6 +141,7 @@ class OfferItem(BaseModel):
     offer_id: str
     order_id: str
     status: str
+    batch_id: str | None = None
     distance_km: float | None = None
     expires_at: datetime
 
@@ -150,6 +155,8 @@ class AcceptOfferResponse(BaseModel):
     order_id: str
     rider_id: str
     status: str
+    batch_id: str | None = None
+    batched_order_ids: list[str] | None = None
     rider_active_load: int
     rider_capacity: int
 

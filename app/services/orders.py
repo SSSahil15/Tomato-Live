@@ -82,6 +82,9 @@ async def build_order_response(db: AsyncSession, redis: Redis, order: Order) -> 
         eta_seconds=eta,
         rider_location=rider_loc,
         dispatch_attempts=order.dispatch_attempts,
+        batch_id=order.batch_id,
+        batch_sequence=order.batch_sequence,
+        simulation_run_id=order.simulation_run_id,
         created_at=order.created_at,
         updated_at=order.updated_at,
         paid_at=order.paid_at,
@@ -158,6 +161,7 @@ async def create_order(
         restaurant_lat=restaurant.lat,
         restaurant_lng=restaurant.lng,
         notes=payload.notes,
+        simulation_run_id=payload.simulation_run_id,
     )
     db.add(order)
     await db.flush()

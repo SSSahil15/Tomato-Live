@@ -1,8 +1,98 @@
+from dataclasses import dataclass
 import math
 from typing import Tuple
 
 
 EARTH_RADIUS_KM = 6371.0088
+
+
+@dataclass(frozen=True)
+class BatchRouteEvaluation:
+    compatible: bool
+    pickup_distance_km: float
+    best_route: str
+    batched_distance_km: float
+    solo_a_km: float
+    solo_b_km: float
+    detour_a_km: float
+    detour_b_km: float
+    total_detour_km: float
+
+
+def evaluate_two_order_batch(
+    a_pickup: Tuple[float, float],
+    a_dropoff: Tuple[float, float],
+    b_pickup: Tuple[float, float],
+    b_dropoff: Tuple[float, float],
+    max_pickup_distance_km: float = 1.0,
+    max_delivery_detour_km: float = 1.5,
+) -> BatchRouteEvaluation:
+    """Evaluate genuine two-order route compatibility across all feasible pickup/dropoff sequences.
+
+    Evaluates all 4 valid pickup-before-dropoff sequences:
+    - A_pickup -> B_pickup -> A_dropoff -> B_dropoff
+    - A_pickup -> B_pickup -> B_dropoff -> A_dropoff
+    - B_pickup -> A_pickup -> A_dropoff -> B_dropoff
+    - B_pickup -> A_pickup -> B_dropoff -> A_dropoff
+
+    Computes per-order detour compared to direct solo routes (pickup -> dropoff).
+    Compatible only when pickup proximity and max per-order detour are within limits.
+    """
+    pickup_dist = haversine_km(a_pickup[0], a_pickup[1], b_pickup[0], b_pickup[1])
+    solo_a = haversine_km(a_pickup[0], a_pickup[1], a_dropoff[0], a_dropoff[1])
+    solo_b = haversine_km(b_pickup[0], b_pickup[1], b_dropoff[0], b_dropoff[1])
+    ab_drop = haversine_km(a_dropoff[0], a_dropoff[1], b_dropoff[0], b_dropoff[1])
+    b_pick_to_a_drop = haversine_km(b_pickup[0], b_pickup[1], a_dropoff[0], a_dropoff[1])
+    a_pick_to_b_drop = haversine_km(a_pickup[0], a_pickup[1], b_dropoff[0], b_dropoff[1])
+
+    routes = [
+        (
+            "A_pick->B_pick->A_drop->B_drop",
+            pickup_dist + b_pick_to_a_drop + ab_drop,
+            pickup_dist + b_pick_to_a_drop,
+            b_pick_to_a_drop + ab_drop,
+        ),
+        (
+            "A_pick->B_pick->B_drop->A_drop",
+            pickup_dist + solo_b + ab_drop,
+            pickup_dist + solo_b + ab_drop,
+            solo_b,
+        ),
+        (
+            "B_pick->A_pick->A_drop->B_drop",
+            pickup_dist + solo_a + ab_drop,
+            solo_a,
+            pickup_dist + solo_a + ab_drop,
+        ),
+        (
+            "B_pick->A_pick->B_drop->A_drop",
+            pickup_dist + a_pick_to_b_drop + ab_drop,
+            a_pick_to_b_drop + ab_drop,
+            pickup_dist + a_pick_to_b_drop,
+        ),
+    ]
+
+    best_name, best_total, dist_a, dist_b = min(routes, key=lambda r: r[1])
+    detour_a = max(0.0, dist_a - solo_a)
+    detour_b = max(0.0, dist_b - solo_b)
+    total_detour = best_total - (solo_a + solo_b)
+
+    compatible = (
+        pickup_dist <= max_pickup_distance_km
+        and max(detour_a, detour_b) <= max_delivery_detour_km
+    )
+
+    return BatchRouteEvaluation(
+        compatible=compatible,
+        pickup_distance_km=round(pickup_dist, 3),
+        best_route=best_name,
+        batched_distance_km=round(best_total, 3),
+        solo_a_km=round(solo_a, 3),
+        solo_b_km=round(solo_b, 3),
+        detour_a_km=round(detour_a, 3),
+        detour_b_km=round(detour_b, 3),
+        total_detour_km=round(total_detour, 3),
+    )
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:

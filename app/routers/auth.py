@@ -1,12 +1,16 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_db
 from app.errors import AppError
 from app.models import User
+from app.rate_limit import enforce_rate_limit, extract_client_ip
+from app.redis_client import get_redis
 from app.schemas import LoginRequest, MeResponse, RegisterRequest, TokenResponse
 from app.security import Actor, get_current_actor
 from app.services.auth import login_user, register_user
@@ -24,9 +28,20 @@ async def register(
 
 @router.post("/token", response_model=TokenResponse)
 async def token(
+    request: Request,
     payload: LoginRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> TokenResponse:
+    settings = get_settings()
+    client_ip = extract_client_ip(request)
+    await enforce_rate_limit(
+        redis=redis,
+        scope="auth_login",
+        identifier=client_ip,
+        limit=settings.rate_limit_auth_login,
+        window_seconds=settings.rate_limit_auth_window_seconds,
+    )
     return await login_user(db, payload)
 
 

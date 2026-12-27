@@ -2,6 +2,7 @@ import { ArrowRight, BookOpen, ExternalLink, FileCode2, Lock, ShieldCheck, Termi
 import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { apiUrl } from '@/lib/apiUrl';
 
 const GUIDE_SECTIONS = [
   { id: 'intro', label: 'Introduction' },
@@ -45,14 +46,14 @@ export function GuidesPage() {
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Link>
             <a
-              href="/docs"
+              href={apiUrl('/docs')}
               className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3.5 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span>Swagger (/docs)</span>
               <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
             </a>
             <a
-              href="/redoc"
+              href={apiUrl('/redoc')}
               className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3.5 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span>ReDoc (/redoc)</span>

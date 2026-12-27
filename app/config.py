@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     # Redis
     redis_url: str = "redis://localhost:6379/0"
     redis_password: str = ""
+    redis_allow_unauthenticated_internal: bool = False
     redis_socket_timeout_seconds: float = 5.0
     redis_connect_timeout_seconds: float = 5.0
     redis_health_check_interval_seconds: int = 30
@@ -193,6 +194,28 @@ class Settings(BaseSettings):
         return f"worker-{socket.gethostname()}-{os.getpid()}"
 
 
+def _is_internal_redis_host(hostname: str | None) -> bool:
+    """Return True if hostname is a private/loopback IP or single-label internal service name.
+
+    Matches Render internal Key Value hostnames (e.g. ``red-xxxxxxxxxxxxxxxxxxxx``),
+    Docker/Kubernetes internal service names without dots, and RFC1918/loopback IPs.
+    Public domain names (containing dots) are always rejected.
+    """
+    if not hostname:
+        return False
+    host = hostname.strip().lower()
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_private or addr.is_loopback
+    except ValueError:
+        pass
+    if "." in host:
+        return False
+    return host.startswith("red-") or host == "localhost"
+
+
 def _validate_positive_and_ordered_settings(settings: Settings) -> None:
     if settings.jwt_expire_minutes <= 0:
         raise ValueError("JWT_EXPIRE_MINUTES must be > 0")
@@ -251,11 +274,22 @@ def validate_production_security(
     if db_pass in PLACEHOLDER_DB_PASSWORDS or db_pass.lower().startswith("change-me"):
         raise ValueError("DATABASE_URL must use a non-default password when ENV=production")
 
-    # Validate Redis authentication is configured in production
+    # Validate Redis authentication is configured in production.
+    # Unauthenticated connections are rejected by default, and only allowed when
+    # REDIS_ALLOW_UNAUTHENTICATED_INTERNAL=true is explicitly set for a private
+    # non-TLS internal Key Value hostname (e.g. Render redis://red-...:6379).
     parsed_redis = urlparse(settings.redis_url or "")
+    redis_scheme = (parsed_redis.scheme or "").lower()
     redis_pass = (parsed_redis.password or settings.redis_password or "").strip()
     if redis_pass in PLACEHOLDER_REDIS_PASSWORDS or redis_pass.lower().startswith("change-me"):
-        raise ValueError("Redis password must be set via REDIS_URL or REDIS_PASSWORD when ENV=production")
+        allow_internal = (
+            redis_pass == ""
+            and settings.redis_allow_unauthenticated_internal
+            and redis_scheme == "redis"
+            and _is_internal_redis_host(parsed_redis.hostname)
+        )
+        if not allow_internal:
+            raise ValueError("Redis password must be set via REDIS_URL or REDIS_PASSWORD when ENV=production")
 
     if require_jwt:
         secret = (settings.jwt_secret or "").strip()

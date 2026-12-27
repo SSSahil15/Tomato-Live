@@ -2,6 +2,7 @@ import { ArrowLeft, Clock } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { apiUrl } from '@/lib/apiUrl';
 
 interface PlaceholderPageProps {
   title: string;
@@ -42,7 +43,7 @@ export function PlaceholderPage({ title, phase, description, plannedItems }: Pla
               <span>Back to Overview</span>
             </Link>
             <a
-              href="/docs"
+              href={apiUrl('/docs')}
               className="inline-flex h-9 items-center justify-center rounded-md px-3 text-sm font-medium text-primary hover:bg-primary-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               Open Swagger (/docs)

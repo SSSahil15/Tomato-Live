@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { apiUrl } from '@/lib/apiUrl';
 import { SseParser } from '@/lib/sseParser';
 import type { ApiErrorEnvelope } from '@/types/auth';
 import type {
@@ -170,7 +171,7 @@ export function useOrderTracking() {
       setConnectionState(attempt === 0 ? 'connecting' : 'reconnecting');
       setErrorMessage(null);
 
-      const url = `/api/orders/${encodeURIComponent(orderId)}/track`;
+      const url = apiUrl(`/api/orders/${encodeURIComponent(orderId)}/track`);
 
       try {
         const response = await fetch(url, {

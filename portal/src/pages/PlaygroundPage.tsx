@@ -14,6 +14,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useAuth } from '@/context/AuthContext';
+import { apiUrl } from '@/lib/apiUrl';
 import {
   buildResolvedUrl,
   buildSafeCurlCommand,
@@ -74,7 +75,7 @@ export function PlaygroundPage() {
     setSchemaLoading(true);
     setSchemaError(null);
     try {
-      const res = await fetch('/openapi.json', {
+      const res = await fetch(apiUrl('/openapi.json'), {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
       });
@@ -210,7 +211,7 @@ export function PlaygroundPage() {
       const timeoutId = window.setTimeout(() => controller.abort(), selectedEndpoint.isSse ? 4000 : 12000);
       let res: Response;
       try {
-        res = await fetch(resolvedUrl, { ...init, signal: controller.signal });
+        res = await fetch(apiUrl(resolvedUrl), { ...init, signal: controller.signal });
       } finally {
         window.clearTimeout(timeoutId);
       }

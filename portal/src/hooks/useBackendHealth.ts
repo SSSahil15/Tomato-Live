@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiUrl } from '@/lib/apiUrl';
 import type {
   BackendHealthSnapshot,
   BackendHealthState,
@@ -95,8 +96,8 @@ export function useBackendHealth(): BackendHealthSnapshot {
     let errorMessage: string | null = null;
 
     const [healthRes, readyRes] = await Promise.allSettled([
-      fetchWithTimeout('/health', controller.signal),
-      fetchWithTimeout('/ready', controller.signal),
+      fetchWithTimeout(apiUrl('/health'), controller.signal),
+      fetchWithTimeout(apiUrl('/ready'), controller.signal),
     ]);
 
     if (controller.signal.aborted) {

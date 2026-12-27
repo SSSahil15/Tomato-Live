@@ -1,3 +1,4 @@
+import { apiUrl } from '@/lib/apiUrl';
 import type { ApiErrorEnvelope } from '@/types/auth';
 
 export class ApiClientError extends Error {
@@ -43,7 +44,7 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
 
   let response: Response;
   try {
-    response = await fetch(path, {
+    response = await fetch(apiUrl(path), {
       ...rest,
       headers: requestHeaders,
       cache: 'no-store',

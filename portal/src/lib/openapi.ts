@@ -1,3 +1,4 @@
+import { getApiBaseUrl, resolveApiUrl } from './apiUrl.ts';
 import type {
   HttpMethod,
   OpenApiDocument,
@@ -229,9 +230,12 @@ export function buildSafeCurlCommand(
   urlPath: string,
   headerValues: Record<string, string>,
   bodyText: string,
+  apiBaseUrl?: string | null,
 ): string {
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8000';
-  const fullUrl = `${origin}${urlPath}`;
+  const configuredBase = apiBaseUrl !== undefined ? apiBaseUrl : getApiBaseUrl();
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8000';
+  const fullUrl = resolveApiUrl(urlPath, configuredBase || origin);
   const parts: string[] = [`curl -X ${posixShellQuote(endpoint.method)}`];
 
   if (endpoint.requiresAuth) {

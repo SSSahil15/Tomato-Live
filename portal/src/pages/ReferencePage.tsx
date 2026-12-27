@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react';
 import { Link, useOutletContext } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { apiUrl } from '@/lib/apiUrl';
 import type { PortalOutletContext } from '@/types/layout';
 
 const TOMATO_SCALAR_CSS = `
@@ -39,7 +40,7 @@ export function ReferencePage() {
 
   const configuration = useMemo(
     () => ({
-      url: '/openapi.json',
+      url: apiUrl('/openapi.json'),
       theme: 'default' as const,
       darkMode: theme === 'dark',
       forceDarkModeState: (theme === 'dark' ? 'dark' : 'light') as 'dark' | 'light',
@@ -99,14 +100,14 @@ export function ReferencePage() {
             <span>Support AI</span>
           </Link>
           <a
-            href="/docs"
+            href={apiUrl('/docs')}
             className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span>Swagger</span>
             <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
           </a>
           <a
-            href="/redoc"
+            href={apiUrl('/redoc')}
             className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span>ReDoc</span>

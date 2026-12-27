@@ -16,6 +16,7 @@ import { Link, useOutletContext } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { apiUrl } from '@/lib/apiUrl';
 import type { BackendHealthState } from '@/types/health';
 import type { PortalOutletContext } from '@/types/layout';
 import type { FeatureItem } from '@/types/portal';
@@ -176,7 +177,7 @@ export function OverviewPage() {
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Link>
             <a
-              href="/docs"
+              href={apiUrl('/docs')}
               className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-border bg-surface px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
             >
               <FileCode2 className="h-4 w-4" aria-hidden="true" />
@@ -322,13 +323,13 @@ curl http://localhost:8000/ready`}</code>
             </pre>
             <div className="flex flex-wrap items-center gap-3">
               <a
-                href="/redoc"
+                href={apiUrl('/redoc')}
                 className="inline-flex h-9 items-center justify-center rounded-md border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               >
                 Open ReDoc (/redoc)
               </a>
               <a
-                href="/openapi.json"
+                href={apiUrl('/openapi.json')}
                 className="inline-flex h-9 items-center justify-center rounded-md border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
               >
                 View OpenAPI JSON

@@ -7,7 +7,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import get_settings
-from app.db import Base
+from app.db import Base, normalize_database_url
 import app.models  # noqa: F401  ensure models are registered on metadata
 
 config = context.config
@@ -16,7 +16,11 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url)
+normalized_database_url = normalize_database_url(settings.database_url)
+# Escape '%' only at the ConfigParser boundary so URL-encoded credentials
+# (e.g. '%40') do not trigger interpolation errors; ConfigParser unescapes
+# '%%' back to '%' when SQLAlchemy reads the option.
+config.set_main_option("sqlalchemy.url", normalized_database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

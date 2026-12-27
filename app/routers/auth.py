@@ -20,9 +20,20 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def register(
+    request: Request,
     payload: RegisterRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> TokenResponse:
+    settings = get_settings()
+    client_ip = extract_client_ip(request)
+    await enforce_rate_limit(
+        redis=redis,
+        scope="auth_register",
+        identifier=client_ip,
+        limit=settings.rate_limit_auth_register,
+        window_seconds=settings.rate_limit_auth_window_seconds,
+    )
     return await register_user(db, payload)
 
 

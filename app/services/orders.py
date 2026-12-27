@@ -68,7 +68,8 @@ async def get_rider_location_snapshot(
     last_seen = await redis.get(rider_last_seen_key(rider_id))
     if pos and pos[0] is not None:
         lng, lat = pos[0]
-        is_stale = False
+        # Missing or unparseable last_seen must NEVER be treated as a live location.
+        is_stale = True
         if last_seen:
             try:
                 ls_dt = ensure_utc(datetime.fromisoformat(last_seen.replace("Z", "+00:00")))
@@ -207,7 +208,7 @@ async def create_order(
         {
             "name": item.name,
             "quantity": item.quantity,
-            "unit_price": float(item.unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "unit_price": str(item.unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
         }
         for item in payload.items
     ]

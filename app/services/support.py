@@ -130,21 +130,32 @@ async def tool_get_latest_rider_location(
     rider_row = await db.get(Rider, snap.rider_id)
     last_seen_dt = ensure_utc(rider_row.last_seen_at) if rider_row else None
     stale_seconds = _seconds_between(last_seen_dt, utcnow()) if last_seen_dt else None
+    # Never calculate a live rider ETA from stale or last-known coordinates.
+    live_coords = None if snap.is_stale else (snap.lat, snap.lng)
     eta = compute_order_eta_seconds(
         status=order.status,
         restaurant_coords=(order.restaurant_lat, order.restaurant_lng),
         customer_coords=(order.delivery_lat, order.delivery_lng),
-        rider_coords=(snap.lat, snap.lng),
+        rider_coords=live_coords,
         speed_kmh=settings.rider_assumed_speed_kmh,
         prep_buffer_minutes=settings.prep_buffer_minutes,
     )
     return {
         "has_rider": True,
         "rider_id": snap.rider_id,
-        "location": {"lat": snap.lat, "lng": snap.lng, "last_seen_at": snap.last_seen_at},
+        "location": {
+            "lat": snap.lat,
+            "lng": snap.lng,
+            "last_seen_at": snap.last_seen_at,
+            "is_stale": snap.is_stale,
+            "location_source": snap.location_source,
+        },
+        "is_stale": snap.is_stale,
+        "location_source": snap.location_source,
         "distance_to_customer_km": round(dist_to_cust, 2),
         "seconds_since_last_ping": stale_seconds,
         "eta_seconds": eta,
+        "eta_source": "fallback" if snap.is_stale else "live",
     }
 
 
@@ -301,8 +312,9 @@ def _build_grounded_answer(
     if status == OrderStatus.PICKED_UP.value and location_info.get("location"):
         loc = location_info["location"]
         dist = location_info.get("distance_to_customer_km")
+        freshness = "last-known (stale)" if location_info.get("is_stale") else "last seen"
         parts.append(
-            f"Rider {location_info['rider_id']} was last seen at ({loc['lat']:.5f}, {loc['lng']:.5f}), "
+            f"Rider {location_info['rider_id']} was {freshness} at ({loc['lat']:.5f}, {loc['lng']:.5f}), "
             f"{dist} km from the delivery address. Estimated arrival is {eta_text}."
         )
     elif status == OrderStatus.READY.value:

@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import time
+from urllib.parse import urlparse
 
 import fakeredis.aioredis
 from httpx import ASGITransport, AsyncClient
@@ -25,6 +26,57 @@ from app.main import create_app
 import app.models  # noqa: F401
 from app.redis_client import get_redis, set_redis_client
 
+_ALLOWED_LOCAL_TEST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "postgres", "redis"})
+_FORBIDDEN_DB_NAMES = frozenset({"", "postgres", "tomato", "production", "prod", "main", "default"})
+
+
+def validate_test_database_url(url: str) -> None:
+    """Guard against accidentally running destructive test fixtures on non-test databases."""
+    env = (os.getenv("ENV") or "development").strip().lower()
+    if env == "production":
+        raise RuntimeError("Refusing to run destructive test fixtures when ENV=production")
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_LOCAL_TEST_HOSTS:
+        raise RuntimeError(
+            f"Refusing to run drop_all/create_all against non-local database host: {host!r}"
+        )
+
+    db_name = (parsed.path or "").lstrip("/").lower()
+    if db_name in _FORBIDDEN_DB_NAMES:
+        raise RuntimeError(
+            f"Refusing to run destructive test fixtures against protected database name: {db_name!r}"
+        )
+
+    segments = db_name.replace("-", "_").split("_")
+    if "test" not in segments and not db_name.endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to run destructive test fixtures: database name {db_name!r} must clearly indicate a test database"
+        )
+
+
+def validate_test_redis_url(url: str) -> None:
+    """Guard against accidentally running flushdb() on a shared or production Redis database."""
+    env = (os.getenv("ENV") or "development").strip().lower()
+    if env == "production":
+        raise RuntimeError("Refusing to run flushdb() when ENV=production")
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_LOCAL_TEST_HOSTS:
+        raise RuntimeError(f"Refusing to run flushdb() against non-local Redis host: {host!r}")
+
+    db_path = (parsed.path or "").lstrip("/")
+    if not db_path:
+        raise RuntimeError("Refusing to run flushdb() on default Redis DB 0; use a dedicated DB index >= 1")
+    try:
+        db_index = int(db_path)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid Redis DB index in TEST_REDIS_URL: {db_path!r}") from exc
+    if db_index < 1:
+        raise RuntimeError(f"Refusing to run flushdb() on Redis DB {db_index}; use a dedicated DB index >= 1")
+
 
 def sign_webhook(raw_body: bytes, secret: str = "whsec_aiopen_r2_test", timestamp: int | None = None) -> str:
     ts = int(timestamp if timestamp is not None else time.time())
@@ -38,6 +90,7 @@ async def db_engine(tmp_path):
     get_settings.cache_clear()
     test_db_url = os.getenv("TEST_DATABASE_URL")
     if test_db_url:
+        validate_test_database_url(test_db_url)
         engine = create_async_engine(test_db_url, pool_pre_ping=True, future=True)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
@@ -79,6 +132,7 @@ async def db_session(session_factory):
 async def fake_redis():
     test_redis_url = os.getenv("TEST_REDIS_URL")
     if test_redis_url:
+        validate_test_redis_url(test_redis_url)
         from redis.asyncio import Redis
 
         client = Redis.from_url(test_redis_url, decode_responses=True)

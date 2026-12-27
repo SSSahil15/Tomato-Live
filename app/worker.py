@@ -110,13 +110,28 @@ async def run_stream_consumer(stop_event: asyncio.Event, consumer_name: str) -> 
     settings = get_settings()
     redis = get_redis()
     session_factory = get_session_factory()
+    max_concurrency = max(1, settings.worker_max_concurrency)
+    semaphore = asyncio.Semaphore(max_concurrency)
+    in_flight: set[asyncio.Task] = set()
+
+    async def _bounded_process(stream_name: str, msg_id: str, fields: dict) -> None:
+        async with semaphore:
+            await _process_stream_message(
+                redis,
+                session_factory,
+                stream_name,
+                settings.dispatch_group,
+                msg_id,
+                fields,
+            )
 
     await ensure_stream_group(redis, settings.dispatch_stream, settings.dispatch_group)
     logger.info(
-        "Dispatch stream consumer started: stream=%s group=%s consumer=%s",
+        "Dispatch stream consumer started: stream=%s group=%s consumer=%s max_concurrency=%d",
         settings.dispatch_stream,
         settings.dispatch_group,
         consumer_name,
+        max_concurrency,
     )
 
     # Recover any abandoned messages left behind before this worker started
@@ -133,45 +148,45 @@ async def run_stream_consumer(stop_event: asyncio.Event, consumer_name: str) -> 
         logger.exception("Initial XAUTOCLAIM failed: %s", exc)
 
     loop_count = 0
-    while not stop_event.is_set():
-        try:
-            # Periodically reclaim stale messages from crashed peer workers
-            if loop_count > 0 and loop_count % 15 == 0:
-                await reclaim_stale_messages(
-                    redis=redis,
-                    session_factory=session_factory,
-                    stream_name=settings.dispatch_stream,
-                    group_name=settings.dispatch_group,
-                    consumer_name=consumer_name,
-                    min_idle_ms=settings.worker_claim_idle_ms,
+    try:
+        while not stop_event.is_set():
+            try:
+                # Periodically reclaim stale messages from crashed peer workers
+                if loop_count > 0 and loop_count % 15 == 0:
+                    await reclaim_stale_messages(
+                        redis=redis,
+                        session_factory=session_factory,
+                        stream_name=settings.dispatch_stream,
+                        group_name=settings.dispatch_group,
+                        consumer_name=consumer_name,
+                        min_idle_ms=settings.worker_claim_idle_ms,
+                    )
+
+                entries = await redis.xreadgroup(
+                    groupname=settings.dispatch_group,
+                    consumername=consumer_name,
+                    streams={settings.dispatch_stream: ">"},
+                    count=max(20, max_concurrency * 2),
+                    block=1000,
                 )
+                loop_count += 1
+            except Exception as exc:
+                logger.exception("Error reading dispatch stream: %s", exc)
+                await asyncio.sleep(1.0)
+                continue
 
-            entries = await redis.xreadgroup(
-                groupname=settings.dispatch_group,
-                consumername=consumer_name,
-                streams={settings.dispatch_stream: ">"},
-                count=20,
-                block=1000,
-            )
-            loop_count += 1
-        except Exception as exc:
-            logger.exception("Error reading dispatch stream: %s", exc)
-            await asyncio.sleep(1.0)
-            continue
+            if not entries:
+                continue
 
-        if not entries:
-            continue
-
-        for stream_name, messages in entries:
-            for msg_id, fields in messages:
-                await _process_stream_message(
-                    redis,
-                    session_factory,
-                    stream_name,
-                    settings.dispatch_group,
-                    msg_id,
-                    fields,
-                )
+            for stream_name, messages in entries:
+                for msg_id, fields in messages:
+                    task = asyncio.create_task(_bounded_process(stream_name, msg_id, fields))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+    finally:
+        if in_flight:
+            logger.info("Draining %d in-flight dispatch task(s) before shutdown", len(in_flight))
+            await asyncio.gather(*in_flight, return_exceptions=True)
 
 
 async def run_sweeper(stop_event: asyncio.Event, consumer_name: str) -> None:

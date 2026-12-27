@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     trusted_proxy_ips: str = "127.0.0.1"
     rate_limit_auth_login: int = 20
+    rate_limit_auth_register: int = 10
     rate_limit_auth_window_seconds: int = 60
     rate_limit_orders_create: int = 120
     rate_limit_orders_window_seconds: int = 60

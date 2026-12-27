@@ -30,10 +30,12 @@ async def update_rider_location_endpoint(
     redis: Annotated[Redis, Depends(get_redis)],
 ) -> RiderLocationUpdateResponse:
     settings = get_settings()
+    # Key by authenticated caller identity (actor.id) so one rider cannot exhaust
+    # another rider's rate-limit bucket by targeting their rider_id.
     await enforce_rate_limit(
         redis=redis,
         scope="rider_location",
-        identifier=rider_id,
+        identifier=actor.id,
         limit=settings.rate_limit_rider_location,
         window_seconds=settings.rate_limit_rider_location_window_seconds,
     )

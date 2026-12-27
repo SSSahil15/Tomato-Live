@@ -61,15 +61,37 @@ async def ops_metrics_endpoint(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[Redis, Depends(get_redis)],
 ) -> dict:
+    from datetime import datetime, timedelta, timezone
     from sqlalchemy import func, select
-    from app.models import OutboxEvent
+    from app.models import DispatchOffer, OutboxEvent, Rider
     from app.redis_client import WORKER_HEARTBEAT_PREFIX
+    from app.services.auth import ensure_utc
 
     settings = get_settings()
+    now = datetime.now(timezone.utc)
+    offline_cutoff = now - timedelta(seconds=settings.rider_offline_after_seconds)
+
     try:
         stream_length = await redis.xlen(settings.dispatch_stream)
     except Exception:
         stream_length = -1
+
+    redis_memory: dict[str, int | float | None] = {
+        "used_memory_bytes": None,
+        "maxmemory_bytes": None,
+        "memory_utilization_ratio": None,
+    }
+    try:
+        mem_info = await redis.info("memory")
+        used = int(mem_info.get("used_memory", 0))
+        max_mem = int(mem_info.get("maxmemory", 0))
+        redis_memory = {
+            "used_memory_bytes": used,
+            "maxmemory_bytes": max_mem,
+            "memory_utilization_ratio": round(used / max_mem, 4) if max_mem > 0 else None,
+        }
+    except Exception:
+        pass
 
     worker_keys: list[str] = []
     try:
@@ -82,12 +104,55 @@ async def ops_metrics_endpoint(
         select(OutboxEvent.status, func.count(OutboxEvent.id)).group_by(OutboxEvent.status)
     )
     outbox_counts = {str(s): int(c) for s, c in outbox_res.all()}
+
+    oldest_pending = (
+        await db.execute(
+            select(func.min(OutboxEvent.created_at)).where(OutboxEvent.status == "PENDING")
+        )
+    ).scalar_one_or_none()
+    oldest_dt = ensure_utc(oldest_pending)
+    oldest_age_seconds = max(0, int((now - oldest_dt).total_seconds())) if oldest_dt else 0
+
+    offer_counts_res = await db.execute(
+        select(DispatchOffer.status, func.count(DispatchOffer.id)).group_by(DispatchOffer.status)
+    )
+    offer_counts = {str(s): int(c) for s, c in offer_counts_res.all()}
+
+    online_riders = int(
+        (
+            await db.execute(
+                select(func.count(Rider.id)).where(
+                    Rider.is_online.is_(True),
+                    Rider.last_seen_at >= offline_cutoff,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    stale_riders = int(
+        (
+            await db.execute(
+                select(func.count(Rider.id)).where(
+                    Rider.is_online.is_(True),
+                    Rider.last_seen_at < offline_cutoff,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+
     surge = await get_surge_snapshot(db, redis, use_cache=True)
 
     return {
         "dispatch_stream_length": stream_length,
+        "redis_memory": redis_memory,
         "active_workers": len(worker_keys),
         "worker_heartbeats": worker_keys,
         "outbox_counts": outbox_counts,
+        "oldest_pending_outbox_age_seconds": oldest_age_seconds,
+        "pending_offers": offer_counts.get("PENDING", 0),
+        "expired_offers": offer_counts.get("EXPIRED", 0),
+        "online_riders": online_riders,
+        "stale_riders": stale_riders,
         "surge": surge.to_dict(),
     }

@@ -509,12 +509,22 @@ async def test_retry_cooldown_prevents_repeated_enqueueing_and_resets_when_rider
         json={"status": "DELIVERED"},
     )
 
-    # Now retry_unassigned_ready_orders SHOULD immediately enqueue ord2 once (and lease prevents double push)
+    # Drain earlier outbox events so we isolate the RETRY requeue strictly
+    from app.services.outbox import publish_pending_outbox_events
+
+    async with session_factory() as db:
+        await publish_pending_outbox_events(db, fake_redis, publisher_id="test-drain")
+    before_stream_len = await fake_redis.xlen(settings.dispatch_stream)
+
+    # Now retry_unassigned_ready_orders SHOULD immediately stage ord2 once via outbox (lease prevents double push)
     async with session_factory() as db:
         assert await retry_unassigned_ready_orders(db, fake_redis) == 1
         assert await retry_unassigned_ready_orders(db, fake_redis) == 0
+        # Stream stays unchanged until the transactional outbox publisher delivers it
+        assert await fake_redis.xlen(settings.dispatch_stream) == before_stream_len
+        assert await publish_pending_outbox_events(db, fake_redis, publisher_id="test-pub") == 1
         o2_after = await dispatch_order_once(db, fake_redis, ord2["id"])
         assert o2_after is not None
         assert o2_after.rider_id == rider["id"]
 
-    assert await fake_redis.xlen(settings.dispatch_stream) == 1
+    assert await fake_redis.xlen(settings.dispatch_stream) == before_stream_len + 1

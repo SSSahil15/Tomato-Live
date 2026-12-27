@@ -13,7 +13,6 @@ from app.geo import compute_order_eta_seconds, evaluate_two_order_batch, haversi
 from app.models import DispatchOffer, Order, OrderEvent, Rider
 from app.redis_client import (
     RIDER_GEO_KEY,
-    enqueue_dispatch_order,
     publish_order_event,
     rider_last_seen_key,
     rider_meta_key,
@@ -21,6 +20,7 @@ from app.redis_client import (
 from app.schemas import AcceptOfferResponse, OfferItem, RiderOffersResponse
 from app.security import Actor
 from app.services.auth import ensure_utc
+from app.services.outbox import enqueue_outbox_event
 from app.services.surge import compute_candidate_priority_score, get_surge_snapshot
 from app.state_machine import OfferStatus, OrderStatus, UserRole
 
@@ -734,9 +734,18 @@ async def accept_offer(
             for oid in sorted_order_ids
             if locked_orders[oid].status == OrderStatus.READY.value and locked_orders[oid].assigned_rider_id is None
         ]
-        await db.commit()
         for oid in retry_ids:
-            await enqueue_dispatch_order(redis, oid, reason="OFFER_EXPIRED")
+            locked_orders[oid].next_dispatch_retry_at = None
+            locked_orders[oid].dispatch_retry_count = 0
+            enqueue_outbox_event(
+                db,
+                event_type="dispatch_ready",
+                target_kind="stream",
+                target_name=settings.dispatch_stream,
+                order_id=oid,
+                payload={"order_id": oid, "reason": "OFFER_EXPIRED"},
+            )
+        await db.commit()
         raise AppError(
             status_code=409,
             code="OFFER_EXPIRED",
@@ -969,8 +978,12 @@ async def decline_offer(
     sorted_offer_ids = sorted({ofid for ofid, _ in offer_meta_list})
 
     # 1. Lock Orders (sorted)
+    locked_orders_by_id: dict[str, Order] = {}
     for oid in sorted_order_ids:
-        await db.execute(select(Order.id).where(Order.id == oid).with_for_update())
+        o_res = await db.execute(select(Order).where(Order.id == oid).with_for_update())
+        ord_row = o_res.scalar_one_or_none()
+        if ord_row is not None:
+            locked_orders_by_id[oid] = ord_row
 
     # 2. Lock Rider
     rider_res = await db.execute(select(Rider).where(Rider.id == rider_id).with_for_update())
@@ -1001,17 +1014,22 @@ async def decline_offer(
 
     offers_to_decline = [o for o in offers if o.status == OfferStatus.PENDING.value]
 
-    order_ids_to_retry: list[str] = []
+    settings = get_settings()
     for of_row in offers_to_decline:
         of_row.status = OfferStatus.DECLINED.value
         of_row.responded_at = now
-        order_ids_to_retry.append(of_row.order_id)
-        await db.execute(
-            update(Order)
-            .where(Order.id == of_row.order_id, Order.assigned_rider_id.is_(None))
-            .values(next_dispatch_retry_at=None, dispatch_retry_count=0)
-            .execution_options(synchronize_session=False)
-        )
+        ord_row = locked_orders_by_id.get(of_row.order_id)
+        if ord_row and ord_row.status == OrderStatus.READY.value and ord_row.assigned_rider_id is None:
+            ord_row.next_dispatch_retry_at = None
+            ord_row.dispatch_retry_count = 0
+            enqueue_outbox_event(
+                db,
+                event_type="dispatch_ready",
+                target_kind="stream",
+                target_name=settings.dispatch_stream,
+                order_id=of_row.order_id,
+                payload={"order_id": of_row.order_id, "reason": "OFFER_DECLINED"},
+            )
         db.add(
             OrderEvent(
                 order_id=of_row.order_id,
@@ -1022,43 +1040,78 @@ async def decline_offer(
             )
         )
     await db.commit()
-
-    for oid in order_ids_to_retry:
-        await enqueue_dispatch_order(redis, oid, reason="OFFER_DECLINED")
     return {"offer_id": offer_id, "status": "DECLINED", "batch_id": batch_id}
 
 
 async def sweep_expired_offers(db: AsyncSession, redis: Redis) -> int:
-    """Expire PENDING offers past expires_at (including batch siblings) and re-enqueue orders."""
+    """Expire PENDING offers past expires_at (including batch siblings) safely.
+
+    Follows the global lock order strictly (Orders sorted -> DispatchOffers sorted)
+    so concurrent accepts or cancellations cannot deadlock or have an ACCEPTED offer
+    overwritten as EXPIRED. Requeues surviving READY unassigned orders via outbox.
+    """
+    settings = get_settings()
     now = utcnow()
-    res = await db.execute(
-        select(DispatchOffer).where(
+
+    # Step 1: Pre-read candidate expired offer metadata WITHOUT acquiring row locks.
+    meta_res = await db.execute(
+        select(DispatchOffer.id, DispatchOffer.order_id, DispatchOffer.batch_id)
+        .where(
             DispatchOffer.status == OfferStatus.PENDING.value,
             DispatchOffer.expires_at <= now,
         )
+        .order_by(DispatchOffer.expires_at.asc())
+        .limit(200)
     )
-    expired_offers = res.scalars().all()
-    if not expired_offers:
+    expired_meta = meta_res.all()
+    if not expired_meta:
         return 0
 
-    expired_batch_ids = {o.batch_id for o in expired_offers if o.batch_id is not None}
-    if expired_batch_ids:
+    offer_ids: set[str] = {str(of_id) for of_id, _, _ in expired_meta}
+    order_ids: set[str] = {str(o_id) for _, o_id, _ in expired_meta}
+    batch_ids: set[str] = {str(b_id) for _, _, b_id in expired_meta if b_id is not None}
+
+    if batch_ids:
         sib_res = await db.execute(
-            select(DispatchOffer).where(
-                DispatchOffer.batch_id.in_(expired_batch_ids),
+            select(DispatchOffer.id, DispatchOffer.order_id).where(
+                DispatchOffer.batch_id.in_(batch_ids),
                 DispatchOffer.status == OfferStatus.PENDING.value,
             )
         )
-        seen_ids = {o.id for o in expired_offers}
-        for sib in sib_res.scalars().all():
-            if sib.id not in seen_ids:
-                expired_offers.append(sib)
-                seen_ids.add(sib.id)
+        for sib_of_id, sib_o_id in sib_res.all():
+            offer_ids.add(str(sib_of_id))
+            order_ids.add(str(sib_o_id))
 
+    sorted_order_ids = sorted(order_ids)
+    sorted_offer_ids = sorted(offer_ids)
+
+    # Step 2: Lock affected Orders in sorted ID order.
+    orders_res = await db.execute(
+        select(Order)
+        .where(Order.id.in_(sorted_order_ids))
+        .order_by(Order.id.asc())
+        .with_for_update()
+    )
+    orders_by_id = {o.id: o for o in orders_res.scalars().all()}
+
+    # Step 3: Lock affected DispatchOffers in sorted ID order.
+    offers_res = await db.execute(
+        select(DispatchOffer)
+        .where(DispatchOffer.id.in_(sorted_offer_ids))
+        .order_by(DispatchOffer.id.asc())
+        .with_for_update()
+    )
+    locked_offers = offers_res.scalars().all()
+
+    # Re-verify status == PENDING under lock (never overwrite an ACCEPTED/DECLINED/SUPERSEDED offer).
+    expired_count = 0
     order_ids_to_redispatch: set[str] = set()
-    for offer in expired_offers:
+    for offer in locked_offers:
+        if offer.status != OfferStatus.PENDING.value:
+            continue
         offer.status = OfferStatus.EXPIRED.value
         offer.responded_at = now
+        expired_count += 1
         db.add(
             OrderEvent(
                 order_id=offer.order_id,
@@ -1070,22 +1123,26 @@ async def sweep_expired_offers(db: AsyncSession, redis: Redis) -> int:
         )
         order_ids_to_redispatch.add(offer.order_id)
 
-    for order_id in order_ids_to_redispatch:
-        await db.execute(
-            update(Order)
-            .where(Order.id == order_id, Order.assigned_rider_id.is_(None))
-            .values(next_dispatch_retry_at=None, dispatch_retry_count=0)
-            .execution_options(synchronize_session=False)
-        )
+    if expired_count == 0:
+        await db.rollback()
+        return 0
+
+    for order_id in sorted(order_ids_to_redispatch):
+        ord_row = orders_by_id.get(order_id)
+        if ord_row and ord_row.status == OrderStatus.READY.value and ord_row.assigned_rider_id is None:
+            ord_row.next_dispatch_retry_at = None
+            ord_row.dispatch_retry_count = 0
+            enqueue_outbox_event(
+                db,
+                event_type="dispatch_ready",
+                target_kind="stream",
+                target_name=settings.dispatch_stream,
+                order_id=order_id,
+                payload={"order_id": order_id, "reason": "OFFER_EXPIRED"},
+            )
 
     await db.commit()
-
-    for order_id in order_ids_to_redispatch:
-        order = await db.get(Order, order_id)
-        if order and order.status == OrderStatus.READY.value and order.assigned_rider_id is None:
-            await enqueue_dispatch_order(redis, order_id, reason="OFFER_EXPIRED")
-
-    return len(expired_offers)
+    return expired_count
 
 
 async def sweep_offline_riders(db: AsyncSession, redis: Redis) -> int:
@@ -1164,11 +1221,17 @@ async def retry_unassigned_ready_orders(db: AsyncSession, redis: Redis) -> int:
             .execution_options(synchronize_session=False)
         )
         if claim.rowcount == 1:
+            enqueue_outbox_event(
+                db,
+                event_type="dispatch_ready",
+                target_kind="stream",
+                target_name=settings.dispatch_stream,
+                order_id=order.id,
+                payload={"order_id": order.id, "reason": "RETRY"},
+            )
             to_enqueue.append(order.id)
 
     if to_enqueue:
         await db.commit()
-        for order_id in to_enqueue:
-            await enqueue_dispatch_order(redis, order_id, reason="RETRY")
 
     return len(to_enqueue)
